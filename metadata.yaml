@@ -1,6 +1,6 @@
 name: astrbot_plugin_sdtbu_ac_control_tools
 author: iicemeta
-version: "1.1.1"
+version: "1.1.2"
 desc: |-
   山东工商学院宿舍空调控制工具（仅私聊，一人一份会话）。
 

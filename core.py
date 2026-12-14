@@ -679,29 +679,52 @@ class AcController:
         )
 
     async def set_temperature(self, value: float) -> tuple[int, str]:
-        """Set the target temperature, clamped to the device range.
+        """Set the target temperature and report what the device settled on.
+
+        ``minTemp``/``maxTemp`` are advisory values published by the server:
+        the API does not reject out-of-range writes and only the lower bound is
+        guarded in hardware.  The requested value is therefore sent as-is, then
+        the device is re-read so the caller can report the value that actually
+        took effect instead of an assumed clamp.
 
         Args:
             value: Requested temperature in Celsius.
 
         Returns:
-            A ``(applied, note)`` tuple. ``note`` is empty unless clamped.
+            A ``(applied, note)`` tuple.  ``note`` is empty when the request
+            took effect unchanged inside the advertised range; otherwise it
+            explains the deviation.
         """
         device = await self.get_device()
         fan = device.get("deviceFan") or {}
         low = int(fan.get("minTemp") or 18)
         high = int(fan.get("maxTemp") or 24)
         target = int(round(value))
-        clamped = min(max(target, low), high)
-        note = ""
-        if clamped != target:
-            note = f"请求 {target}°C 超出可调范围，已限制为 {clamped}°C"
         await self.send(
             "AirWriteSettingTemp",
-            lambda body: body["deviceFan"].__setitem__("tempSetting", clamped),
+            lambda body: body["deviceFan"].__setitem__("tempSetting", target),
             device=device,
         )
-        return clamped, note
+        applied = target
+        try:
+            fresh = await self.get_device()
+            applied = int((fresh.get("deviceFan") or {}).get("tempSetting", target))
+        except (SdtbuError, httpx.HTTPError, TypeError, ValueError):
+            return target, "已下发，但回读失败；实际生效值请用 /sacc stats 确认"
+        out_of_range = target < low or target > high
+        if applied != target:
+            note = (
+                f"请求 {target}°C 超出可调范围 {low}–{high}°C，"
+                f"设备实际生效 {applied}°C"
+            )
+        elif out_of_range:
+            note = (
+                f"请求 {target}°C 超出可调范围 {low}–{high}°C，"
+                f"设备实际接受 {applied}°C"
+            )
+        else:
+            note = ""
+        return applied, note
 
     async def set_power(self, on: bool) -> dict[str, Any]:
         """Turn the air conditioner on or off."""

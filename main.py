@@ -83,7 +83,7 @@ HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
 
 /sacc stats          查看室温、设定温度与运行状态
 /sacc h|m|l|a        风速：高速 / 中速 / 低速 / 自动
-/sacc temp <温度>    设定温度（自动限制在设备可调范围）
+/sacc temp <温度>    设定温度（超出 18–24 仍会下发，并回报实际生效值）
 /sacc on|off         开启 / 关闭
 /sacc mode cool|heat 制冷 / 制热
 /sacc login          扫码登录（绑定你本人的账号，登录后每 5 分钟保活）
@@ -720,7 +720,7 @@ class SdtbuAcPlugin(Star):
 
         Args:
             action(string): 操作类型，取值 speed（风速）、temp（设定温度）、power（开关）、mode（模式）。
-            value(string): speed 取 auto/low/mid/high；temp 取摄氏度数字如 24；power 取 on/off；mode 取 cool/heat。
+            value(string): speed 取 auto/low/mid/high；temp 取摄氏度数字如 24（超出 18–24 也会下发，返回值以设备回读为准）；power 取 on/off；mode 取 cool/heat。
 
         Returns:
             执行结果与最新状态文本。
