@@ -1,0 +1,2 @@
+# 统一 LF：插件要能原样 docker cp 进容器运行，行尾不能因平台变化
+* text=auto eol=lf

@@ -1,0 +1,33 @@
+name: astrbot_plugin_sdtbu_ac_control_tools
+author: iicemeta
+version: "1.1.1"
+desc: |-
+  山东工商学院宿舍空调控制工具（仅私聊，一人一份会话）。
+
+  - 私聊隔离：按「平台:发送者」分配独立会话，A 只看到并控制 A 宿舍的空调，互不覆盖
+  - 扫码登录（企业微信扫一次码即可，无需保存账号密码）
+  - 会话保活：持久化每人的 CAS 的 CASTGC，登录后每 5 分钟自动换票，多用户错开串行、失败退避并提醒
+  - 指令控制：风速（高/中/低/自动）、设定温度、开关、制冷/制热
+  - 状态查询：室内温度、设定温度、运行状态、余额
+  - 同时注册为 `/sacc` 指令组与 LLM 工具，支持自然语言控制
+  - 群聊一律拒绝：群里没有「每个人的宿舍」这个概念
+display_name: 山东工商学院空调控制工具
+short_desc: 用 /sacc 或自然语言控制宿舍空调
+category: utility
+tags:
+  - airconditioner
+  - sdtbu
+  - campus
+  - iot
+support_platforms:
+  - aiocqhttp
+  - qq_official
+  - telegram
+  - wecom
+  - wecom_ai_bot
+  - lark
+  - dingtalk
+  - discord
+  - slack
+  - webchat
+astrbot_version: ">=4.16,<5"

@@ -1,0 +1,32 @@
+{
+  "device_no": {
+    "type": "string",
+    "description": "强制指定空调设备编号。多用户使用时请留空：每个账号登录后自动发现自己宿舍的设备。",
+    "default": ""
+  },
+  "keepalive_interval": {
+    "type": "int",
+    "description": "保活间隔（秒）。从每个用户扫码登录成功起算，到期用 CASTGC 换新 token。默认 300（5 分钟）。",
+    "default": 300
+  },
+  "keepalive_stagger": {
+    "type": "float",
+    "description": "两个用户保活之间的强制间隔（秒）。到期时刻相同也串行执行，避免同时请求被校园服务拦截。",
+    "default": 3.0
+  },
+  "global_min_gap": {
+    "type": "float",
+    "description": "所有用户出站请求之间的全局最小间隔（秒）。插件内所有 HTTP 请求共享一道闸门，排队发送。",
+    "default": 1.0
+  },
+  "command_interval": {
+    "type": "float",
+    "description": "同一账号两条控制指令之间的最小间隔（秒）。服务端有节流，实测低于 6.5 秒会被拒绝。",
+    "default": 6.5
+  },
+  "idle_ttl": {
+    "type": "int",
+    "description": "内存中用户上下文的空闲回收时间（秒）。超时后关闭该用户的 HTTP 连接，不影响已保存的登录。",
+    "default": 1800
+  }
+}
