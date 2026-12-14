@@ -6,13 +6,13 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.1.2
+- 版本：1.1.3
 
 ## 能做什么
 
 | 能力 | 说明 |
 | --- | --- |
-| 状态查询 | 室温、设定温度、风速、模式、开关、余额 |
+| 状态查询 | 室温、设定温度、风速、模式、开关、余额，以及保活与续约次数 |
 | 指令控制 | 风速（高/中/低/自动）、设定温度、开关、制冷/制热 |
 | 扫码登录 | 企业微信扫一次码，不保存账号密码 |
 | 自动保活 | 登录后每 5 分钟续期，失效自动换票，无需反复扫码 |
@@ -29,14 +29,14 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.1.2.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.1.3.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.1.2.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.1.3.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
@@ -61,7 +61,7 @@ Added llm tool: sdtbu_ac_status
 
 | 指令 | 作用 | 示例 |
 | --- | --- | --- |
-| `/sacc stats` | 查看室温、设定温度、风速、模式、开关、余额 | `/sacc stats` |
+| `/sacc stats` | 查看室温、设定温度、风速、模式、开关、余额、认证续约次数 | `/sacc stats` |
 | `/sacc h` / `m` / `l` / `a` | 风速：高速 / 中速 / 低速 / 自动 | `/sacc m` |
 | `/sacc temp <温度>` | 设定温度（摄氏度）；超出 18–24 仍会下发，并回报设备实际生效值 | `/sacc temp 24` |
 | `/sacc on` / `off` | 开启 / 关闭 | `/sacc off` |
@@ -83,6 +83,16 @@ Added llm tool: sdtbu_ac_status
 - 「把空调关了」
 
 模型会调用对应工具。指令更稳定，自然语言更省事，两者可混用。
+
+## 认证续约
+
+`/sacc stats` 最后一行显示三项计数：
+
+- **保活**：定时保活成功执行的次数（默认每 5 分钟一次）
+- **token 续期**：用 CAS 凭据换到新 token 的次数，token 失效时才发生
+- **cookie 轮换**：CAS 下发新 CASTGC 的次数，轮换后旧值即作废
+
+计数只增不减，随登录态保存在本地，`/sacc login` 重新扫码后从 0 开始；不含任何凭据内容，可以放心截图。
 
 ## 常见问题
 

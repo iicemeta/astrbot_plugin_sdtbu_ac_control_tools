@@ -116,11 +116,31 @@ class Session:
     last_ok_at: float = 0.0
     failed_count: int = 0
     next_keepalive_at: float = 0.0
+    # Renewal counters, surfaced by /sacc stats.
+    keepalive_runs: int = 0
+    token_renewals: int = 0
+    cookie_renewals: int = 0
 
     @property
     def has_credentials(self) -> bool:
         """Whether any credential is stored."""
         return bool(self.token or self.castgc)
+
+
+def format_renewals(session: Session) -> str:
+    """Render the credential-renewal counters for ``/sacc stats``.
+
+    Args:
+        session: Session whose counters are shown.
+
+    Returns:
+        One line, e.g. ``认证：保活 24 次 · token 续期 3 次 · cookie 轮换 1 次``.
+    """
+    return (
+        f"认证：保活 {int(session.keepalive_runs)} 次 · "
+        f"token 续期 {int(session.token_renewals)} 次 · "
+        f"cookie 轮换 {int(session.cookie_renewals)} 次"
+    )
 
 
 class SessionStore:
@@ -307,6 +327,7 @@ class CasAuth:
             ticket_source = castgc or self.session.castgc
             if not ticket_source:
                 raise LoginRequired("没有可用的 CAS 凭据，请扫码登录")
+            previous_castgc = self.session.castgc
             self._set_castgc(ticket_source)
 
             st = await self._fetch_service_ticket()
@@ -320,6 +341,11 @@ class CasAuth:
             rotated = _cookie_value(self.client.cookies, "CASTGC")
             if rotated:
                 self.session.castgc = rotated
+                if previous_castgc and rotated != previous_castgc:
+                    self.session.cookie_renewals = (
+                        int(self.session.cookie_renewals) + 1
+                    )
+            self.session.token_renewals = int(self.session.token_renewals) + 1
             self.store.save(self.session)
             return self.session
 

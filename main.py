@@ -54,6 +54,7 @@ try:  # imported as a package by AstrBot
         SdtbuError,
         Session,
         SessionStore,
+        format_renewals,
         render_qr_png,
     )
 except ImportError:  # imported as a top-level module by tooling
@@ -76,12 +77,13 @@ except ImportError:  # imported as a top-level module by tooling
         SdtbuError,
         Session,
         SessionStore,
+        format_renewals,
         render_qr_png,
     )
 
 HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
 
-/sacc stats          查看室温、设定温度与运行状态
+/sacc stats          查看室温、设定温度、运行状态与认证续约次数
 /sacc h|m|l|a        风速：高速 / 中速 / 低速 / 自动
 /sacc temp <温度>    设定温度（超出 18–24 仍会下发，并回报实际生效值）
 /sacc on|off         开启 / 关闭
@@ -416,6 +418,7 @@ class SdtbuAcPlugin(Star):
                 session = ctx.auth.session
                 session.failed_count = 0
                 session.last_ok_at = time.time()
+                session.keepalive_runs = int(session.keepalive_runs) + 1
                 session.next_keepalive_at = (
                     session.last_ok_at + self._interval * random.uniform(0.95, 1.10)
                 )
@@ -471,7 +474,7 @@ class SdtbuAcPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(self._error_text(exc))
             return
-        yield event.plain_result(text)
+        yield event.plain_result(f"{text}\n{format_renewals(ctx.auth.session)}")
 
     @sacc.command("h")
     async def cmd_speed_high(self, event: AstrMessageEvent):
