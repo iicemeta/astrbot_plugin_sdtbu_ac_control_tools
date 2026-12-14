@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 import uuid
 from collections.abc import Callable
@@ -125,6 +126,24 @@ class Session:
     def has_credentials(self) -> bool:
         """Whether any credential is stored."""
         return bool(self.token or self.castgc)
+
+
+def format_temp(value: Any) -> str:
+    """Render a temperature for display, dropping a trailing ``.0``.
+
+    Args:
+        value: Number or numeric string; anything else renders as ``-``.
+
+    Returns:
+        ``"26"`` for ``26.0``, ``"25.5"`` for ``25.5``.
+    """
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "-"
+    if not math.isfinite(number):
+        return "-"
+    return f"{number:g}"
 
 
 def format_renewals(session: Session) -> str:
@@ -704,14 +723,15 @@ class AcController:
             lambda body: body["deviceFan"].__setitem__("windSpeed", speed),
         )
 
-    async def set_temperature(self, value: float) -> tuple[int, str]:
+    async def set_temperature(self, value: float) -> tuple[float, str]:
         """Set the target temperature and report what the device settled on.
 
         ``minTemp``/``maxTemp`` are advisory values published by the server:
         the API does not reject out-of-range writes and only the lower bound is
-        guarded in hardware.  The requested value is therefore sent as-is, then
-        the device is re-read so the caller can report the value that actually
-        took effect instead of an assumed clamp.
+        guarded in hardware.  Fractional values are accepted too — the web UI
+        forwards them verbatim — so the request is rounded to one decimal and
+        sent as-is, then the device is re-read so the caller can report the
+        value that actually took effect instead of an assumed clamp.
 
         Args:
             value: Requested temperature in Celsius.
@@ -720,33 +740,46 @@ class AcController:
             A ``(applied, note)`` tuple.  ``note`` is empty when the request
             took effect unchanged inside the advertised range; otherwise it
             explains the deviation.
+
+        Raises:
+            SdtbuError: ``value`` is not a finite number.
         """
+        try:
+            target = round(float(value), 1)
+        except (TypeError, ValueError) as exc:
+            raise SdtbuError("温度必须是数字") from exc
+        if not math.isfinite(target):
+            raise SdtbuError("温度必须是有限数字")
         device = await self.get_device()
         fan = device.get("deviceFan") or {}
         low = int(fan.get("minTemp") or 18)
         high = int(fan.get("maxTemp") or 24)
-        target = int(round(value))
+        # The web UI sends a bare integer for whole degrees and a decimal
+        # otherwise; mirror that so the body stays byte-similar to the app.
+        payload_value: float | int = (
+            int(target) if float(target).is_integer() else target
+        )
         await self.send(
             "AirWriteSettingTemp",
-            lambda body: body["deviceFan"].__setitem__("tempSetting", target),
+            lambda body: body["deviceFan"].__setitem__("tempSetting", payload_value),
             device=device,
         )
         applied = target
         try:
             fresh = await self.get_device()
-            applied = int((fresh.get("deviceFan") or {}).get("tempSetting", target))
+            applied = float((fresh.get("deviceFan") or {}).get("tempSetting", target))
         except (SdtbuError, httpx.HTTPError, TypeError, ValueError):
             return target, "已下发，但回读失败；实际生效值请用 /sacc stats 确认"
         out_of_range = target < low or target > high
-        if applied != target:
+        if abs(applied - target) > 0.05:
             note = (
-                f"请求 {target}°C 超出可调范围 {low}–{high}°C，"
-                f"设备实际生效 {applied}°C"
+                f"请求 {format_temp(target)}°C 超出可调范围 {low}–{high}°C，"
+                f"设备实际生效 {format_temp(applied)}°C"
             )
         elif out_of_range:
             note = (
-                f"请求 {target}°C 超出可调范围 {low}–{high}°C，"
-                f"设备实际接受 {applied}°C"
+                f"请求 {format_temp(target)}°C 超出可调范围 {low}–{high}°C，"
+                f"设备实际接受 {format_temp(applied)}°C"
             )
         else:
             note = ""
@@ -787,8 +820,8 @@ class AcController:
             f"设备 {device.get('deviceNo', '-')}"
             + (f" · {location}" if location else ""),
             f"运行状态：{power}",
-            f"室内温度：{fan.get('currentTemp', '-')}°C",
-            f"设定温度：{fan.get('tempSetting', '-')}°C（可调 {low}–{high}）",
+            f"室内温度：{format_temp(fan.get('currentTemp'))}°C",
+            f"设定温度：{format_temp(fan.get('tempSetting'))}°C（可调 {low}–{high}）",
             f"风速：{speed}",
             f"模式：{mode}",
         ]

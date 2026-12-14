@@ -6,7 +6,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.1.3
+- 版本：1.1.4
 
 ## 能做什么
 
@@ -29,14 +29,14 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.1.3.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.1.4.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.1.3.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.1.4.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
@@ -63,7 +63,7 @@ Added llm tool: sdtbu_ac_status
 | --- | --- | --- |
 | `/sacc stats` | 查看室温、设定温度、风速、模式、开关、余额、认证续约次数 | `/sacc stats` |
 | `/sacc h` / `m` / `l` / `a` | 风速：高速 / 中速 / 低速 / 自动 | `/sacc m` |
-| `/sacc temp <温度>` | 设定温度（摄氏度）；超出 18–24 仍会下发，并回报设备实际生效值 | `/sacc temp 24` |
+| `/sacc temp <温度>` | 设定温度（摄氏度，支持 25.5 这类一位小数）；超出 18–24 仍会下发，并回报设备实际生效值 | `/sacc temp 25.5` |
 | `/sacc on` / `off` | 开启 / 关闭 | `/sacc off` |
 | `/sacc mode cool` / `heat` | 制冷 / 制热（也接受「制冷」「制热」） | `/sacc mode cool` |
 | `/sacc login` | 扫码登录，绑定你自己的账号 | `/sacc login` |

@@ -55,6 +55,7 @@ try:  # imported as a package by AstrBot
         Session,
         SessionStore,
         format_renewals,
+        format_temp,
         render_qr_png,
     )
 except ImportError:  # imported as a top-level module by tooling
@@ -78,6 +79,7 @@ except ImportError:  # imported as a top-level module by tooling
         Session,
         SessionStore,
         format_renewals,
+        format_temp,
         render_qr_png,
     )
 
@@ -85,7 +87,7 @@ HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
 
 /sacc stats          查看室温、设定温度、运行状态与认证续约次数
 /sacc h|m|l|a        风速：高速 / 中速 / 低速 / 自动
-/sacc temp <温度>    设定温度（超出 18–24 仍会下发，并回报实际生效值）
+/sacc temp <温度>    设定温度，支持小数（超出 18–24 仍会下发，并回报实际生效值）
 /sacc on|off         开启 / 关闭
 /sacc mode cool|heat 制冷 / 制热
 /sacc login          扫码登录（绑定你本人的账号，登录后每 5 分钟保活）
@@ -532,7 +534,7 @@ class SdtbuAcPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(self._error_text(exc))
             return
-        head = f"已设定温度：{applied}°C"
+        head = f"已设定温度：{format_temp(applied)}°C"
         if note:
             head += f"\n{note}"
         yield event.plain_result(f"{head}\n\n{state}")
@@ -723,7 +725,7 @@ class SdtbuAcPlugin(Star):
 
         Args:
             action(string): 操作类型，取值 speed（风速）、temp（设定温度）、power（开关）、mode（模式）。
-            value(string): speed 取 auto/low/mid/high；temp 取摄氏度数字如 24（超出 18–24 也会下发，返回值以设备回读为准）；power 取 on/off；mode 取 cool/heat。
+            value(string): speed 取 auto/low/mid/high；temp 取摄氏度数字如 24 或 25.5（保留一位小数，超出 18–24 也会下发，返回值以设备回读为准）；power 取 on/off；mode 取 cool/heat。
 
         Returns:
             执行结果与最新状态文本。
@@ -743,7 +745,7 @@ class SdtbuAcPlugin(Star):
                 if not value_key:
                     return "temp 需要提供目标温度，例如 24"
                 applied, clamp_note = await ctx.ac.set_temperature(float(value_key))
-                note = f"设定温度已设为 {applied}°C"
+                note = f"设定温度已设为 {format_temp(applied)}°C"
                 if clamp_note:
                     note += f"（{clamp_note}）"
             elif action_key == "power":
