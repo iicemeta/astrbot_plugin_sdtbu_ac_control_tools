@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import secrets
 import time
 import uuid
 from collections.abc import Callable
@@ -42,6 +43,13 @@ TOKEN_REVALIDATE_WINDOW = 300.0
 DEFAULT_KEEPALIVE_INTERVAL = 300.0
 DEFAULT_GLOBAL_MIN_GAP = 1.0
 
+# Device sharing and control history.
+SHARE_CODE_TTL = 600.0
+SHARE_MAX_PER_OWNER = 5
+SHARE_MAX_INVITES = 3
+SHARE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+CONTROL_LOG_LIMIT = 200
+
 SPEED_AUTO, SPEED_LOW, SPEED_MID, SPEED_HIGH = 0, 1, 2, 3
 SPEED_NAMES = {0: "自动", 1: "低速", 2: "中速", 3: "高速"}
 MODE_COOL, MODE_HEAT = 1, 0
@@ -63,6 +71,10 @@ class LoginRequired(SdtbuError):
 
 class CommandRejected(SdtbuError):
     """The server accepted the request but refused the command."""
+
+
+class ShareError(Exception):
+    """A device-share operation was refused; the message is user-facing."""
 
 
 def _cookie_value(jar: httpx.Cookies, name: str) -> str:
@@ -191,6 +203,335 @@ class SessionStore:
     def clear(self) -> None:
         """Delete the stored session file if it exists."""
         self.path.unlink(missing_ok=True)
+
+
+class ShareStore:
+    """Device-sharing records: single-use invite codes and sharer links.
+
+    Keys are digests of ``platform:sender_id`` rather than raw sender IDs, so
+    the file never leaks an account identifier.  Layout::
+
+        {"links":   {"<sharer>": {"owner": "<owner>", "label": "...",
+                                  "created_at": 0, "last_used": 0}},
+         "invites": {"<CODE>":   {"owner": "<owner>", "created_at": 0,
+                                  "expires_at": 0}}}
+
+    A link redirects a sharer's requests to the owner's single session, so the
+    owner's credentials are reused and keep-alive keeps running only once.
+    """
+
+    def __init__(self, path: Path, ttl: float = SHARE_CODE_TTL) -> None:
+        self.path = path
+        self.ttl = float(ttl)
+
+    @staticmethod
+    def _empty() -> dict[str, Any]:
+        return {"links": {}, "invites": {}}
+
+    def _load(self) -> dict[str, Any]:
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return self._empty()
+        if not isinstance(raw, dict):
+            return self._empty()
+        data = self._empty()
+        for sector in ("links", "invites"):
+            block = raw.get(sector)
+            if isinstance(block, dict):
+                data[sector] = {
+                    str(k): v for k, v in block.items() if isinstance(v, dict)
+                }
+        return data
+
+    def _save(self, data: dict[str, Any]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        tmp.replace(self.path)
+
+    @staticmethod
+    def _purge_expired(data: dict[str, Any], now: float) -> None:
+        invites = data["invites"]
+        for code in [
+            c for c, v in invites.items() if float(v.get("expires_at") or 0) <= now
+        ]:
+            invites.pop(code, None)
+
+    def create_invite(self, owner_digest: str) -> tuple[str, float]:
+        """Mint a single-use invite code for one owner.
+
+        Args:
+            owner_digest: Digest of the owner's user key.
+
+        Returns:
+            ``(code, expires_at)``.
+
+        Raises:
+            ShareError: the owner already holds too many live codes.
+        """
+        now = time.time()
+        data = self._load()
+        self._purge_expired(data, now)
+        live = [
+            v for v in data["invites"].values() if v.get("owner") == owner_digest
+        ]
+        if len(live) >= SHARE_MAX_INVITES:
+            raise ShareError(
+                f"你已有 {len(live)} 个未使用的邀请码，请先让对方使用或等待过期"
+            )
+        code = ""
+        for _ in range(32):
+            candidate = "".join(
+                secrets.choice(SHARE_CODE_ALPHABET) for _ in range(6)
+            )
+            if candidate not in data["invites"]:
+                code = candidate
+                break
+        if not code:
+            raise ShareError("邀请码生成失败，请稍后再试")
+        expires = now + self.ttl
+        data["invites"][code] = {
+            "owner": owner_digest,
+            "created_at": now,
+            "expires_at": expires,
+        }
+        self._save(data)
+        return code, expires
+
+    def redeem_invite(
+        self, code: str, sharer_digest: str, label: str
+    ) -> dict[str, Any]:
+        """Consume one invite code and bind the sharer to its owner.
+
+        Args:
+            code: Invite code as typed by the sharer.
+            sharer_digest: Digest of the accepting user's key.
+            label: Human-readable name recorded for logs and listings.
+
+        Returns:
+            The new link record.
+
+        Raises:
+            ShareError: unknown/expired code, self-redeem, existing link, or
+                the owner's share slots are full.
+        """
+        now = time.time()
+        data = self._load()
+        self._purge_expired(data, now)
+        normalized = (code or "").strip().upper()
+        invite = data["invites"].get(normalized)
+        if not invite:
+            raise ShareError(
+                "邀请码无效或已过期，请让分享者重新发送 /sacc share invite"
+            )
+        owner = str(invite.get("owner") or "")
+        if not owner:
+            raise ShareError("邀请码数据损坏，请让分享者重新生成")
+        if owner == sharer_digest:
+            raise ShareError("不能接受自己的分享")
+        if data["links"].get(sharer_digest):
+            raise ShareError(
+                "你已在一个共享中，请先发送 /sacc logout 退出后再接受新的分享"
+            )
+        taken = [
+            v for v in data["links"].values() if v.get("owner") == owner
+        ]
+        if len(taken) >= SHARE_MAX_PER_OWNER:
+            raise ShareError(
+                f"分享者的共享名额已满（最多 {SHARE_MAX_PER_OWNER} 个账号）"
+            )
+        link = {
+            "owner": owner,
+            "label": (label or "").strip()[:24],
+            "created_at": now,
+            "last_used": 0.0,
+        }
+        data["links"][sharer_digest] = link
+        data["invites"].pop(normalized, None)
+        self._save(data)
+        return link
+
+    def link_for(self, sharer_digest: str) -> dict[str, Any] | None:
+        """Return the link of one sharer, if any."""
+        return self._load()["links"].get(sharer_digest)
+
+    def links_for_owner(
+        self, owner_digest: str
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return ``(sharer_digest, link)`` pairs created by one owner."""
+        data = self._load()
+        found = [
+            (s, v)
+            for s, v in data["links"].items()
+            if v.get("owner") == owner_digest
+        ]
+        found.sort(key=lambda item: float(item[1].get("created_at") or 0))
+        return found
+
+    def active_invites(
+        self, owner_digest: str
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """Return ``(code, invite)`` pairs that have not expired yet."""
+        data = self._load()
+        self._purge_expired(data, time.time())
+        found = [
+            (c, v)
+            for c, v in data["invites"].items()
+            if v.get("owner") == owner_digest
+        ]
+        found.sort(key=lambda item: float(item[1].get("expires_at") or 0))
+        return found
+
+    def revoke(self, sharer_digest: str) -> bool:
+        """Remove one sharer's link regardless of who owns it."""
+        data = self._load()
+        if data["links"].pop(sharer_digest, None) is None:
+            return False
+        self._save(data)
+        return True
+
+    def revoke_owned(
+        self, owner_digest: str, sharer_digest: str
+    ) -> dict[str, Any] | None:
+        """Remove a link only when it belongs to ``owner_digest``."""
+        data = self._load()
+        link = data["links"].get(sharer_digest)
+        if not link or link.get("owner") != owner_digest:
+            return None
+        data["links"].pop(sharer_digest, None)
+        self._save(data)
+        return link
+
+    def remove_all_for_owner(self, owner_digest: str) -> tuple[int, int]:
+        """Drop every link and pending invite created by one owner.
+
+        Returns:
+            ``(links_removed, invites_removed)``.
+        """
+        data = self._load()
+        links = [
+            s
+            for s, v in data["links"].items()
+            if v.get("owner") == owner_digest
+        ]
+        invites = [
+            c
+            for c, v in data["invites"].items()
+            if v.get("owner") == owner_digest
+        ]
+        for s in links:
+            data["links"].pop(s, None)
+        for c in invites:
+            data["invites"].pop(c, None)
+        if links or invites:
+            self._save(data)
+        return len(links), len(invites)
+
+    def touch(self, sharer_digest: str) -> None:
+        """Record recent activity; writes at most once a minute."""
+        now = time.time()
+        data = self._load()
+        link = data["links"].get(sharer_digest)
+        if not link:
+            return
+        if now - float(link.get("last_used") or 0) < 60:
+            return
+        link["last_used"] = now
+        self._save(data)
+
+
+class ControlLog:
+    """Per-owner control history stored as JSON Lines and capped.
+
+    One file exists per owner device; shared accounts write into the owner's
+    file with their own label, so the owner sees who changed what.
+    """
+
+    def __init__(self, path: Path, limit: int = CONTROL_LOG_LIMIT) -> None:
+        self.path = path
+        self.limit = max(1, int(limit))
+
+    def entries(self) -> list[dict[str, Any]]:
+        """Read every well-formed entry, oldest first."""
+        try:
+            lines = self.path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        out: list[dict[str, Any]] = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                out.append(item)
+        return out
+
+    def append(
+        self,
+        *,
+        actor: str,
+        label: str,
+        action: str,
+        detail: str,
+        ok: bool = True,
+    ) -> None:
+        """Append one control attempt, trimming the oldest beyond the cap."""
+        entry = {
+            "ts": time.time(),
+            "actor": actor,
+            "label": label,
+            "action": action,
+            "detail": detail,
+            "ok": bool(ok),
+        }
+        items = self.entries()
+        items.append(entry)
+        if len(items) > self.limit:
+            items = items[-self.limit :]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(
+            "\n".join(json.dumps(i, ensure_ascii=False) for i in items) + "\n",
+            encoding="utf-8",
+        )
+        tmp.replace(self.path)
+
+    def tail(self, count: int = 10) -> list[dict[str, Any]]:
+        """Return the newest ``count`` entries, oldest first."""
+        if count <= 0:
+            return []
+        return self.entries()[-count:]
+
+    def clear(self) -> None:
+        """Delete the whole log file."""
+        self.path.unlink(missing_ok=True)
+
+
+def format_log_entry(entry: dict[str, Any]) -> str:
+    """Render one control-log entry for ``/sacc log``.
+
+    Args:
+        entry: One record produced by :meth:`ControlLog.append`.
+
+    Returns:
+        A single line such as ``12-15 08:20:11  [本人] 风速 → 中速``.
+    """
+    ts = float(entry.get("ts") or 0)
+    when = time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts > 0 else "—"
+    label = str(entry.get("label") or "").strip()
+    actor = str(entry.get("actor") or "").strip()
+    if label == "本人":
+        who = "本人"
+    elif label and actor and label != actor:
+        who = f"{label}·{actor}"
+    else:
+        who = label or actor or "—"
+    detail = str(entry.get("detail") or "").strip() or "—"
+    return f"{when}  [{who}]  {detail}"
 
 
 class RequestGate:

@@ -41,6 +41,8 @@ try:  # imported as a package by AstrBot
         MODE_COOL,
         MODE_HEAT,
         MODE_NAMES,
+        SHARE_CODE_TTL,
+        SHARE_MAX_PER_OWNER,
         SPEED_AUTO,
         SPEED_HIGH,
         SPEED_LOW,
@@ -49,11 +51,15 @@ try:  # imported as a package by AstrBot
         AcController,
         CasAuth,
         CommandRejected,
+        ControlLog,
         LoginRequired,
         RequestGate,
         SdtbuError,
         Session,
         SessionStore,
+        ShareError,
+        ShareStore,
+        format_log_entry,
         format_renewals,
         format_temp,
         render_qr_png,
@@ -65,6 +71,8 @@ except ImportError:  # imported as a top-level module by tooling
         MODE_COOL,
         MODE_HEAT,
         MODE_NAMES,
+        SHARE_CODE_TTL,
+        SHARE_MAX_PER_OWNER,
         SPEED_AUTO,
         SPEED_HIGH,
         SPEED_LOW,
@@ -73,11 +81,15 @@ except ImportError:  # imported as a top-level module by tooling
         AcController,
         CasAuth,
         CommandRejected,
+        ControlLog,
         LoginRequired,
         RequestGate,
         SdtbuError,
         Session,
         SessionStore,
+        ShareError,
+        ShareStore,
+        format_log_entry,
         format_renewals,
         format_temp,
         render_qr_png,
@@ -92,15 +104,28 @@ HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
 /sacc mode cool|heat 制冷 / 制热
 /sacc login          扫码登录（绑定你本人的账号，登录后每 5 分钟保活）
 /sacc whoami         查看当前绑定的账号与保活状态
-/sacc logout         解除本机保存的登录
+/sacc logout         解除本机保存的登录（共享账号则退出共享）
+/sacc share ...      设备分享：让其他账号共用你的登录，无需重复扫码
+/sacc log [条数]     查看最近的控制记录（含是哪个共享账号操作）
 /sacc help           显示本帮助
 
-每个私聊对象互相独立：你只会看到、也只会控制自己宿舍的空调。"""
+每个私聊对象互相独立：你只会看到、也只会控制自己宿舍的空调。
+分享给其他账号：/sacc share invite 生成邀请码，对方私聊我发 /sacc share accept <码>。"""
 
 GROUP_REFUSAL = (
     "空调控制只在私聊里使用：群里无法区分每个人的宿舍，"
     "请私聊我发送 /sacc help。"
 )
+
+SHARE_HELP_TEXT = """设备分享（仅私聊）
+
+/sacc share invite          生成一次性邀请码（10 分钟有效）
+/sacc share accept <邀请码>  在另一个账号的私聊里接受分享
+/sacc share list            查看已共享的账号与有效邀请码
+/sacc share revoke <编号>    撤销某个账号的共享
+
+共享账号直接复用分享者的登录态，不额外扫码、不额外保活；
+每次控制都会记入 /sacc log，并标明操作账号。"""
 
 MODE_INPUTS = {
     "cool": MODE_COOL,
@@ -121,6 +146,8 @@ MAX_LIVE_USERS = 64
 SCHEDULER_TICK = 10.0
 ALERT_AFTER_FAILURES = 3
 MAX_BACKOFF = 1800.0
+LOG_DEFAULT = 10
+LOG_MAX = 50
 
 
 def _fmt_time(ts: float) -> str:
@@ -155,6 +182,17 @@ class UserContext:
     last_used: float = field(default_factory=time.time)
 
 
+@dataclass
+class Actor:
+    """Who issued the current message, for logging and permission checks."""
+
+    key: str
+    digest: str
+    alias: str
+    label: str = "本人"
+    shared: bool = False
+
+
 class SdtbuAcPlugin(Star):
     """SDTBU air-conditioner control plugin."""
 
@@ -169,6 +207,8 @@ class SdtbuAcPlugin(Star):
         self._data_dir = data_root / "plugin_data" / PLUGIN_DIR_NAME
         self._users_dir = self._data_dir / "users"
         self._users_dir.mkdir(parents=True, exist_ok=True)
+        self._logs_dir = self._data_dir / "logs"
+        self._shares = ShareStore(self._data_dir / "shares.json")
         self._migrate_legacy_session()
 
         self._device_no = str(self.config.get("device_no") or "").strip()
@@ -311,14 +351,96 @@ class SdtbuAcPlugin(Star):
         self._live[key] = ctx
         return ctx
 
-    def _guard(self, event: AstrMessageEvent) -> tuple[UserContext | None, str]:
-        """Reject group chats and unidentifiable senders, then resolve the user."""
+    @staticmethod
+    def _sender_name(event: AstrMessageEvent) -> str:
+        """Best-effort display name of the sender, empty when unavailable."""
+        try:
+            return str(event.get_sender_name() or "").strip()[:24]
+        except Exception:  # noqa: BLE001 - stub events may lack this helper
+            return ""
+
+    def _own_session(self, key: str) -> Session:
+        """Load the session file this sender owns themselves."""
+        return SessionStore(self._state_path(key)).load()
+
+    def _guard(
+        self, event: AstrMessageEvent
+    ) -> tuple[UserContext | None, Actor | None, str]:
+        """Reject group chats and unidentifiable senders, then resolve access.
+
+        Resolution order: the sender's own login wins; otherwise an accepted
+        share redirects to the owner's single session. A shared account never
+        gets its own credentials or its own keep-alive schedule.
+
+        Returns:
+            ``(ctx, actor, error)``; ``ctx`` is ``None`` when ``error`` is set.
+        """
         if not self._is_private(event):
-            return None, GROUP_REFUSAL
+            return None, None, GROUP_REFUSAL
         key = self._sender_key(event)
         if not key:
-            return None, "无法识别你的身份（sender_id 为空），请私聊重试。"
-        return self._ctx(key), ""
+            return None, None, "无法识别你的身份（sender_id 为空），请私聊重试。"
+        digest = self._digest(key)
+        alias = self._alias(key)
+        own = self._own_session(key)
+        if own.has_credentials and own.owner:
+            return (
+                self._ctx(key),
+                Actor(key=key, digest=digest, alias=alias, label="本人"),
+                "",
+            )
+        link = self._shares.link_for(digest)
+        if link is not None:
+            owner_digest = str(link.get("owner") or "")
+            owner_session = SessionStore(
+                self._users_dir / f"{owner_digest}.json"
+            ).load()
+            if owner_session.owner and owner_session.has_credentials:
+                self._shares.touch(digest)
+                label = str(link.get("label") or "").strip() or alias
+                return (
+                    self._ctx(owner_session.owner),
+                    Actor(
+                        key=key,
+                        digest=digest,
+                        alias=alias,
+                        label=label,
+                        shared=True,
+                    ),
+                    "",
+                )
+            return (
+                None,
+                None,
+                "你接受的共享已失效（分享者的登录已过期）。"
+                "请让分享者重新 /sacc login 并再次分享，"
+                "或发送 /sacc logout 退出共享后自行登录。",
+            )
+        return (
+            self._ctx(key),
+            Actor(key=key, digest=digest, alias=alias, label="本人"),
+            "",
+        )
+
+    def _log_control(
+        self,
+        ctx: UserContext,
+        actor: Actor,
+        action: str,
+        detail: str,
+        ok: bool = True,
+    ) -> None:
+        """Append one line to the device owner's control history."""
+        try:
+            ControlLog(self._logs_dir / f"{self._digest(ctx.key)}.jsonl").append(
+                actor=actor.alias,
+                label=actor.label,
+                action=action,
+                detail=detail,
+                ok=ok,
+            )
+        except Exception as exc:  # noqa: BLE001 - logging must not break control
+            logger.warning(f"[sdtbu-ac] failed to write control log: {exc!r}")
 
     def _spawn(self, coro: Any) -> None:
         task = asyncio.create_task(coro)
@@ -467,7 +589,7 @@ class SdtbuAcPlugin(Star):
     @sacc.command("stats", alias={"status"})
     async def cmd_stats(self, event: AstrMessageEvent):
         """查看室温、设定温度与运行状态"""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
@@ -476,7 +598,14 @@ class SdtbuAcPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(self._error_text(exc))
             return
-        yield event.plain_result(f"{text}\n{format_renewals(ctx.auth.session)}")
+        prefix = ""
+        if actor is not None and actor.shared:
+            prefix = (
+                f"共享控制：{actor.label}（分享者槽位 {self._digest(ctx.key)}）\n"
+            )
+        yield event.plain_result(
+            f"{prefix}{text}\n{format_renewals(ctx.auth.session)}"
+        )
 
     @sacc.command("h")
     async def cmd_speed_high(self, event: AstrMessageEvent):
@@ -504,13 +633,18 @@ class SdtbuAcPlugin(Star):
 
     async def _set_speed(self, event: AstrMessageEvent, speed: int) -> Any:
         """Apply one speed level and report the resulting state."""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             return event.plain_result(err)
+        detail = f"风速 → {SPEED_NAMES[speed]}"
         try:
             await ctx.ac.set_speed(speed)
+            self._log_control(ctx, actor, "speed", detail)
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
+            self._log_control(
+                ctx, actor, "speed", f"{detail} 失败：{exc}", ok=False
+            )
             return event.plain_result(self._error_text(exc))
         return event.plain_result(f"已切换风速：{SPEED_NAMES[speed]}\n\n{state}")
 
@@ -521,17 +655,25 @@ class SdtbuAcPlugin(Star):
         Args:
             value(float): 目标温度，单位摄氏度
         """
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
         if not value:
             yield event.plain_result("请提供目标温度，例如：/sacc temp 24")
             return
+        detail = f"设定温度 → {format_temp(value)}°C"
         try:
             applied, note = await ctx.ac.set_temperature(value)
+            logged = f"设定温度 → {format_temp(applied)}°C"
+            if note:
+                logged += f"（{note}）"
+            self._log_control(ctx, actor, "temp", logged)
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
+            self._log_control(
+                ctx, actor, "temp", f"{detail} 失败：{exc}", ok=False
+            )
             yield event.plain_result(self._error_text(exc))
             return
         head = f"已设定温度：{format_temp(applied)}°C"
@@ -542,14 +684,18 @@ class SdtbuAcPlugin(Star):
     @sacc.command("on")
     async def cmd_on(self, event: AstrMessageEvent):
         """开启空调"""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
         try:
             await ctx.ac.set_power(True)
+            self._log_control(ctx, actor, "power", "电源 → 开启")
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
+            self._log_control(
+                ctx, actor, "power", f"电源 → 开启 失败：{exc}", ok=False
+            )
             yield event.plain_result(self._error_text(exc))
             return
         yield event.plain_result(f"已开启空调\n\n{state}")
@@ -557,14 +703,18 @@ class SdtbuAcPlugin(Star):
     @sacc.command("off")
     async def cmd_off(self, event: AstrMessageEvent):
         """关闭空调"""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
         try:
             await ctx.ac.set_power(False)
+            self._log_control(ctx, actor, "power", "电源 → 关闭")
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
+            self._log_control(
+                ctx, actor, "power", f"电源 → 关闭 失败：{exc}", ok=False
+            )
             yield event.plain_result(self._error_text(exc))
             return
         yield event.plain_result(f"已关闭空调\n\n{state}")
@@ -576,7 +726,7 @@ class SdtbuAcPlugin(Star):
         Args:
             mode(string): cool 或 heat
         """
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
@@ -590,10 +740,15 @@ class SdtbuAcPlugin(Star):
             yield event.plain_result("模式仅支持 cool(制冷) 或 heat(制热)")
             return
         value = MODE_INPUTS[key]
+        detail = f"模式 → {MODE_NAMES[value]}"
         try:
             await ctx.ac.set_mode(value)
+            self._log_control(ctx, actor, "mode", detail)
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
+            self._log_control(
+                ctx, actor, "mode", f"{detail} 失败：{exc}", ok=False
+            )
             yield event.plain_result(self._error_text(exc))
             return
         yield event.plain_result(f"已切换模式：{MODE_NAMES[value]}\n\n{state}")
@@ -601,9 +756,15 @@ class SdtbuAcPlugin(Star):
     @sacc.command("login")
     async def cmd_login(self, event: AstrMessageEvent):
         """扫码登录空调系统"""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
+            return
+        if actor is not None and actor.shared:
+            yield event.plain_result(
+                "你当前正在共享使用他人的设备，不能再登录自己的账号；"
+                "如需切换，请先发送 /sacc logout 退出共享。"
+            )
             return
         async with ctx.lock:
             uid, content = ctx.auth.new_qr()
@@ -659,16 +820,32 @@ class SdtbuAcPlugin(Star):
     @sacc.command("whoami")
     async def cmd_whoami(self, event: AstrMessageEvent):
         """查看当前绑定的账号与保活状态"""
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
         session = ctx.auth.session
+        if actor is not None and actor.shared:
+            lines = [
+                f"身份：{actor.key}（共享账号）",
+                f"共享标签：{actor.label}（本地槽位 {actor.digest}）",
+                f"分享者槽位：{self._digest(ctx.key)}",
+                f"学号：{session.student_no or '—'}  {session.student_name or ''}".rstrip(),
+                f"设备：{session.device_no or self._device_no or '自动发现'}",
+                f"登录时间（分享者）：{_fmt_time(session.login_at)}",
+                f"最近一次保活成功：{_fmt_time(session.last_ok_at)}"
+                f"（连续失败 {session.failed_count} 次）",
+                f"下次保活：{_fmt_time(session.next_keepalive_at)}",
+                "保活由分享者账号统一维护，本账号不额外扫码、不额外保活。",
+            ]
+            yield event.plain_result("\n".join(lines))
+            return
         if not session.has_credentials:
             yield event.plain_result(
                 "当前还没有登录记录。发送 /sacc login 扫码绑定你自己的账号。"
             )
             return
+        shares = self._shares.links_for_owner(self._digest(ctx.key))
         lines = [
             f"身份：{ctx.key}",
             f"本地槽位：{self._digest(ctx.key)}",
@@ -678,24 +855,243 @@ class SdtbuAcPlugin(Star):
             f"最近一次保活成功：{_fmt_time(session.last_ok_at)}"
             f"（连续失败 {session.failed_count} 次）",
             f"下次保活：{_fmt_time(session.next_keepalive_at)}",
+            f"已分享账号：{len(shares)} 个"
+            + ("（/sacc share list 查看）" if shares else ""),
         ]
         yield event.plain_result("\n".join(lines))
 
     @sacc.command("logout")
     async def cmd_logout(self, event: AstrMessageEvent):
         """解除本机保存的登录"""
-        ctx, err = self._guard(event)
+        if not self._is_private(event):
+            yield event.plain_result(GROUP_REFUSAL)
+            return
+        key = self._sender_key(event)
+        if not key:
+            yield event.plain_result("无法识别你的身份（sender_id 为空），请私聊重试。")
+            return
+        digest = self._digest(key)
+        own = self._own_session(key)
+        if own.has_credentials and own.owner:
+            ctx = self._ctx(key)
+            ctx.store.clear()
+            ctx.auth.session = ctx.store.load()
+            ctx.auth.client.cookies.clear()
+            self._live.pop(ctx.key, None)
+            removed, invites = self._shares.remove_all_for_owner(digest)
+            tail = ""
+            if removed or invites:
+                tail = f"同时撤销了 {removed} 个共享授权"
+                if invites:
+                    tail += f"，作废 {invites} 个未使用的邀请码"
+                tail += "。"
+            yield event.plain_result(
+                "已解除你这个账号在本机的登录，其他用户不受影响。"
+                f"{tail}下次控制前请重新 /sacc login。"
+            )
+            return
+        if self._shares.link_for(digest) is not None:
+            self._shares.revoke(digest)
+            yield event.plain_result(
+                "已退出共享，你将不再控制该设备；你自己的登录记录未受影响。"
+            )
+            return
+        yield event.plain_result(
+            "当前没有登录记录，也没有接受共享。发送 /sacc login 扫码登录。"
+        )
+
+    @sacc.command("share")
+    async def cmd_share(
+        self, event: AstrMessageEvent, sub: str = "", arg: str = ""
+    ):
+        """设备分享：邀请码 / 接受分享 / 查看 / 撤销
+
+        Args:
+            sub(string): invite / accept / list / revoke
+            arg(string): accept 时为邀请码，revoke 时为编号
+        """
+        if not self._is_private(event):
+            yield event.plain_result(GROUP_REFUSAL)
+            return
+        key = self._sender_key(event)
+        if not key:
+            yield event.plain_result("无法识别你的身份（sender_id 为空），请私聊重试。")
+            return
+        digest = self._digest(key)
+        alias = self._alias(key)
+        action = (sub or "").strip().lower()
+        target = (arg or "").strip()
+        own = self._own_session(key)
+        has_own = bool(own.has_credentials and own.owner)
+        if not action:
+            yield event.plain_result(SHARE_HELP_TEXT)
+            return
+        if action == "invite":
+            if not has_own:
+                yield event.plain_result(
+                    "请先发送 /sacc login 登录你自己的账号，再分享设备。"
+                )
+                return
+            try:
+                code, expires = self._shares.create_invite(digest)
+            except ShareError as exc:
+                yield event.plain_result(str(exc))
+                return
+            minutes = int(SHARE_CODE_TTL // 60)
+            yield event.plain_result(
+                f"分享邀请码：{code}（{minutes} 分钟内有效，仅可使用一次）\n"
+                f"请在对方的私聊中发送：/sacc share accept {code}\n"
+                "对方接受后将能查看并控制你的空调，每次操作都会记入 /sacc log。\n"
+                f"到期时间：{_fmt_time(expires)}"
+            )
+            return
+        if action == "accept":
+            if has_own:
+                yield event.plain_result(
+                    "你已登录自己的账号，无需接受分享；"
+                    "如要改用他人的分享，请先发送 /sacc logout。"
+                )
+                return
+            if not target:
+                yield event.plain_result(
+                    "请带上邀请码，例如：/sacc share accept ABC234"
+                )
+                return
+            label = self._sender_name(event) or alias
+            try:
+                link = self._shares.redeem_invite(target, digest, label)
+            except ShareError as exc:
+                yield event.plain_result(str(exc))
+                return
+            owner_digest = str(link.get("owner") or "")
+            owner_session = SessionStore(
+                self._users_dir / f"{owner_digest}.json"
+            ).load()
+            if not (owner_session.owner and owner_session.has_credentials):
+                self._shares.revoke(digest)
+                yield event.plain_result(
+                    "分享者的登录已失效，请让其重新 /sacc login 后再生成邀请码。"
+                )
+                return
+            yield event.plain_result(
+                f"已接受分享：标签「{link.get('label') or alias}」，"
+                f"分享者槽位 {owner_digest}\n"
+                "现在发送 /sacc stats 即可查看设备，控制指令与本人一致。"
+                "你的操作会记入分享者的控制日志；发送 /sacc logout 可退出共享。"
+            )
+            return
+        if action == "list":
+            if not has_own:
+                if self._shares.link_for(digest) is not None:
+                    link = self._shares.link_for(digest) or {}
+                    yield event.plain_result(
+                        f"你当前正在共享使用他人设备（标签「{link.get('label') or alias}」，"
+                        f"分享者槽位 {link.get('owner')}）。\n"
+                        "只有分享者本人可以查看和撤销共享。"
+                    )
+                    return
+                yield event.plain_result(
+                    "你还没有登录记录，也没有分享设备。"
+                )
+                return
+            links = self._shares.links_for_owner(digest)
+            invites = self._shares.active_invites(digest)
+            if not links and not invites:
+                yield event.plain_result(
+                    "你还没有分享给任何账号。发送 /sacc share invite 生成邀请码。"
+                )
+                return
+            lines: list[str] = []
+            if links:
+                lines.append(f"已分享账号（{len(links)}/{SHARE_MAX_PER_OWNER}）：")
+                for index, (sharer, link) in enumerate(links, start=1):
+                    label = str(link.get("label") or "") or sharer[:8]
+                    used = float(link.get("last_used") or 0)
+                    lines.append(
+                        f"{index}. {label}（{sharer[:8]}）"
+                        f" · 分享于 {_fmt_time(float(link.get('created_at') or 0))}"
+                        f" · 最近使用 {_fmt_time(used) if used else '从未'}"
+                    )
+            if invites:
+                if lines:
+                    lines.append("")
+                lines.append(f"未使用的邀请码（{len(invites)} 个）：")
+                for code, invite in invites:
+                    lines.append(
+                        f"- {code} · 到期 {_fmt_time(float(invite.get('expires_at') or 0))}"
+                    )
+            lines.append("\n撤销共享：/sacc share revoke <编号>")
+            yield event.plain_result("\n".join(lines))
+            return
+        if action == "revoke":
+            if not has_own:
+                yield event.plain_result("只有设备分享者本人可以撤销共享。")
+                return
+            if not target:
+                yield event.plain_result(
+                    "请提供要撤销的编号，例如：/sacc share revoke 1"
+                )
+                return
+            links = self._shares.links_for_owner(digest)
+            if not links:
+                yield event.plain_result("你还没有分享给任何账号。")
+                return
+            chosen: tuple[str, dict[str, Any]] | None = None
+            if target.isdigit():
+                index = int(target)
+                if 1 <= index <= len(links):
+                    chosen = links[index - 1]
+            else:
+                for sharer, link in links:
+                    label = str(link.get("label") or "")
+                    if target in {sharer, sharer[:8]} or (label and target == label):
+                        chosen = (sharer, link)
+                        break
+            if chosen is None:
+                yield event.plain_result(
+                    "没有找到对应的共享账号，发送 /sacc share list 查看编号。"
+                )
+                return
+            sharer, link = chosen
+            self._shares.revoke_owned(digest, sharer)
+            label = str(link.get("label") or "") or sharer[:8]
+            yield event.plain_result(
+                f"已撤销共享：{label}（{sharer[:8]}）。该账号将无法再控制这台设备。"
+            )
+            return
+        yield event.plain_result(SHARE_HELP_TEXT)
+
+    @sacc.command("log")
+    async def cmd_log(self, event: AstrMessageEvent, count: str = ""):
+        """查看最近的控制记录
+
+        Args:
+            count(string): 要显示的条数，默认 10，最多 50
+        """
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             yield event.plain_result(err)
             return
-        ctx.store.clear()
-        ctx.auth.session = ctx.store.load()
-        ctx.auth.client.cookies.clear()
-        self._live.pop(ctx.key, None)
-        yield event.plain_result(
-            "已解除你这个账号在本机的登录，其他用户不受影响。"
-            "下次控制前请重新 /sacc login。"
-        )
+        wanted = LOG_DEFAULT
+        text = (count or "").strip()
+        if text:
+            try:
+                wanted = int(text)
+            except ValueError:
+                yield event.plain_result("条数必须是数字，例如：/sacc log 20")
+                return
+            if wanted <= 0:
+                yield event.plain_result("条数必须大于 0。")
+                return
+            wanted = min(wanted, LOG_MAX)
+        log = ControlLog(self._logs_dir / f"{self._digest(ctx.key)}.jsonl")
+        entries = log.tail(wanted)
+        if not entries:
+            yield event.plain_result("还没有控制记录。")
+            return
+        lines = [f"最近 {len(entries)} 条控制记录（按时间顺序）："]
+        lines.extend(format_log_entry(entry) for entry in entries)
+        yield event.plain_result("\n".join(lines))
 
     # ------------------------------------------------------------- llm tools
 
@@ -706,7 +1102,7 @@ class SdtbuAcPlugin(Star):
         Returns:
             当前状态文本；未登录或不在私聊时返回提示。
         """
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             return err
         try:
@@ -730,37 +1126,53 @@ class SdtbuAcPlugin(Star):
         Returns:
             执行结果与最新状态文本。
         """
-        ctx, err = self._guard(event)
+        ctx, actor, err = self._guard(event)
         if ctx is None:
             return err
         action_key = (action or "").strip().lower()
         value_key = (value or "").strip().lower()
+        detail = ""
         try:
             if action_key == "speed":
                 if value_key not in SPEED_INPUTS:
                     return "speed 的取值必须是 auto / low / mid / high"
+                detail = f"风速 → {SPEED_NAMES[SPEED_INPUTS[value_key]]}"
                 await ctx.ac.set_speed(SPEED_INPUTS[value_key])
+                self._log_control(ctx, actor, "speed", detail)
                 note = f"风速已设为 {SPEED_NAMES[SPEED_INPUTS[value_key]]}"
             elif action_key == "temp":
                 if not value_key:
                     return "temp 需要提供目标温度，例如 24"
+                detail = f"设定温度 → {value_key}°C"
                 applied, clamp_note = await ctx.ac.set_temperature(float(value_key))
+                logged = f"设定温度 → {format_temp(applied)}°C"
+                if clamp_note:
+                    logged += f"（{clamp_note}）"
+                self._log_control(ctx, actor, "temp", logged)
                 note = f"设定温度已设为 {format_temp(applied)}°C"
                 if clamp_note:
                     note += f"（{clamp_note}）"
             elif action_key == "power":
                 if value_key not in {"on", "off"}:
                     return "power 的取值必须是 on 或 off"
+                detail = f"电源 → {'开启' if value_key == 'on' else '关闭'}"
                 await ctx.ac.set_power(value_key == "on")
+                self._log_control(ctx, actor, "power", detail)
                 note = f"空调已{'开启' if value_key == 'on' else '关闭'}"
             elif action_key == "mode":
                 if value_key not in MODE_INPUTS:
                     return "mode 的取值必须是 cool 或 heat"
+                detail = f"模式 → {MODE_NAMES[MODE_INPUTS[value_key]]}"
                 await ctx.ac.set_mode(MODE_INPUTS[value_key])
+                self._log_control(ctx, actor, "mode", detail)
                 note = f"模式已设为 {MODE_NAMES[MODE_INPUTS[value_key]]}"
             else:
                 return "action 必须是 speed / temp / power / mode 之一"
             state = await self._state_text(ctx)
             return f"{note}\n\n{state}"
         except Exception as exc:  # noqa: BLE001
+            if detail:
+                self._log_control(
+                    ctx, actor, action_key, f"{detail} 失败：{exc}", ok=False
+                )
             return self._error_text(exc)

@@ -5,9 +5,12 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 
-# 会话凭据（插件运行时写入 plugin_data，误放到本目录时也不要入库）
+# 会话凭据与运行数据（插件运行时写入 plugin_data，误放到本目录时也不要入库）
 session*.json
 *.legacy-*
+shares.json
+logs/
+*.jsonl
 
 # 编辑器 / 系统
 .idea/
