@@ -33,5 +33,10 @@
     "type": "int",
     "description": "自动温控的室温轮询间隔（秒）。每个开启温控的账号按该间隔读取一次设备状态，低于 10 秒按 10 秒执行。",
     "default": 30
+  },
+  "markdown_default": {
+    "type": "bool",
+    "description": "手动指令回复默认使用 Markdown 排版（列表、加粗、代码块，邀请指令放入代码块方便复制）。用户可用 /sacc md on|off 单独覆盖。",
+    "default": true
   }
 }

@@ -181,17 +181,19 @@ def thermostat_desired_speed(room_temp: float, target: float) -> int:
     return SPEED_LOW if float(room_temp) <= float(target) else SPEED_AUTO
 
 
-def format_renewals(session: Session) -> str:
+def format_renewals(session: Session, markdown: bool = False) -> str:
     """Render the credential-renewal counters for ``/sacc stats``.
 
     Args:
         session: Session whose counters are shown.
+        markdown: Emphasise the label with Markdown when true.
 
     Returns:
         One line, e.g. ``认证：保活 24 次 · token 续期 3 次 · cookie 轮换 1 次``.
     """
+    prefix = "**认证**：" if markdown else "认证："
     return (
-        f"认证：保活 {int(session.keepalive_runs)} 次 · "
+        f"{prefix}保活 {int(session.keepalive_runs)} 次 · "
         f"token 续期 {int(session.token_renewals)} 次 · "
         f"cookie 轮换 {int(session.cookie_renewals)} 次"
     )
@@ -594,6 +596,54 @@ class ThermostatStore:
 
     def clear(self) -> None:
         """Delete the stored settings if present."""
+        self.path.unlink(missing_ok=True)
+
+
+@dataclass
+class OutputPrefs:
+    """Per-sender display preferences.
+
+    ``markdown`` is ``None`` when the sender has never chosen, in which case
+    the plugin-wide default applies.
+    """
+
+    markdown: bool | None = None
+
+
+class PrefStore:
+    """JSON-file persistence for one sender's display preferences."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> OutputPrefs:
+        """Load preferences, returning defaults on a missing or corrupt file."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return OutputPrefs()
+        if not isinstance(raw, dict):
+            return OutputPrefs()
+        value = raw.get("markdown")
+        return OutputPrefs(markdown=value if isinstance(value, bool) else None)
+
+    def set_markdown(self, value: bool | None) -> OutputPrefs:
+        """Persist the sender's Markdown choice; ``None`` resets to default."""
+        prefs = OutputPrefs(markdown=value)
+        if value is None:
+            self.clear()
+            return prefs
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(
+            json.dumps({"markdown": bool(value)}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(self.path)
+        return prefs
+
+    def clear(self) -> None:
+        """Delete the stored preferences if present."""
         self.path.unlink(missing_ok=True)
 
 
@@ -1233,8 +1283,13 @@ class AcController:
     # --------------------------------------------------------------- output
 
     @staticmethod
-    def describe(device: dict[str, Any]) -> str:
-        """Render a compact human-readable state block."""
+    def describe(device: dict[str, Any], markdown: bool = False) -> str:
+        """Render a compact human-readable state block.
+
+        Args:
+            device: Raw device object returned by the campus API.
+            markdown: Use Markdown headings/bullets when true.
+        """
         fan = device.get("deviceFan") or {}
         power = "已开启" if fan.get("fanStatus") == 1 else "已关闭"
         speed = SPEED_NAMES.get(fan.get("windSpeed"), "未知")
@@ -1245,6 +1300,22 @@ class AcController:
             str(device.get(key) or "")
             for key in ("campusTitle", "buildingTitle", "floorTitle", "roomNo")
         )
+        balance = device.get("balance")
+        battery = device.get("roomBattery") or device.get("battery")
+        if markdown:
+            lines = [
+                f"**设备** `{device.get('deviceNo', '-')}`"
+                + (f" · {location}" if location else ""),
+                f"- **运行状态**：{power}",
+                f"- **室内温度**：**{format_temp(fan.get('currentTemp'))}°C**",
+                f"- **设定温度**：**{format_temp(fan.get('tempSetting'))}°C**"
+                + f"（可调 {low}–{high}）",
+                f"- **风速**：{speed}",
+                f"- **模式**：{mode}",
+            ]
+            if balance is not None or battery is not None:
+                lines.append(f"- **余额**：{balance} 元 · 电表 {battery} 度")
+            return "\n".join(lines)
         lines = [
             f"设备 {device.get('deviceNo', '-')}"
             + (f" · {location}" if location else ""),
@@ -1254,8 +1325,6 @@ class AcController:
             f"风速：{speed}",
             f"模式：{mode}",
         ]
-        balance = device.get("balance")
-        battery = device.get("roomBattery") or device.get("battery")
         if balance is not None or battery is not None:
             lines.append(f"余额：{balance} 元 · 电表 {battery} 度")
         return "\n".join(lines)

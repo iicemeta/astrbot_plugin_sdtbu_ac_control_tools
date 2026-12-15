@@ -8,7 +8,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.4.0
+- 版本：1.5.0
 
 ## 能做什么
 
@@ -21,7 +21,8 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 | 设备分享 | 一次性邀请码授权其他账号共用你的登录，不重复扫码、不重复保活（最多 5 个账号） |
 | 控制日志 | 记录每次调整的时间、操作账号与结果，可查是哪个共享账号改的 |
 | 自动温控 | 冬季制热：室温 ≤ 目标切低速升温，> 目标切自动待机，不关机 |
-| 双入口 | `/sacc` 指令，或直接说人话让 AI 调用（状态、控制与日志查询） |
+| 回复排版 | 指令回复默认 Markdown（列表/加粗/代码块），`/sacc md off` 可按人切回纯文本 |
+| 双入口 | `/sacc` 指令，或直接说人话让 AI 调用（除设备分享外的全部能力） |
 
 ## 使用前确认
 
@@ -34,14 +35,14 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.4.0.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.5.0.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.4.0.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.5.0.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
@@ -52,6 +53,11 @@ unzip astrbot_plugin_sdtbu_ac_control_tools-v1.4.0.zip -d AstrBot/data/plugins/
 Added llm tool: sdtbu_ac_status
 Added llm tool: sdtbu_ac_control
 Added llm tool: sdtbu_ac_log
+Added llm tool: sdtbu_ac_thermo
+Added llm tool: sdtbu_ac_whoami
+Added llm tool: sdtbu_ac_login
+Added llm tool: sdtbu_ac_logout
+Added llm tool: sdtbu_ac_help
 ```
 
 ## 首次使用
@@ -84,9 +90,32 @@ Added llm tool: sdtbu_ac_log
 | `/sacc thermo <目标>` | 开启自动温控并设定目标室温（10–35°C，支持小数） | `/sacc thermo 25.5` |
 | `/sacc thermo` | 查看自动温控状态与最近动作 | `/sacc thermo` |
 | `/sacc thermo off` | 关闭自动温控 | `/sacc thermo off` |
+| `/sacc md` | 查看当前回复格式与来源 | `/sacc md` |
+| `/sacc md on` / `off` / `auto` | 开启 Markdown 排版 / 改用纯文本 / 恢复跟随默认设置 | `/sacc md off` |
 | `/sacc help` | 显示帮助 | `/sacc help` |
 
 只发 `/sacc` 会列出全部子指令。指令组同时注册了中文别名 `/空调`。
+
+## 回复格式（Markdown）
+
+手动发送 `/sacc ...` 指令时，回复默认使用 Markdown 排版：
+
+- 状态显示为列表 + 加粗温度/状态，设备号与槽位用行内代码；
+- 设备分享邀请码与 `/sacc share accept <码>` 放进代码块，点一下就能复制完整指令；
+- 群聊拒绝、未登录等提示仍保持简洁文本。
+
+每个私聊对象可单独选择是否使用 Markdown：
+
+| 指令 | 作用 |
+| --- | --- |
+| `/sacc md` | 查看当前格式与来源（个人设置 / 默认设置） |
+| `/sacc md on` | 开启 Markdown 排版 |
+| `/sacc md off` | 改用纯文本（不支持 Markdown 的平台建议关闭） |
+| `/sacc md auto` | 清除个人设置，恢复跟随插件配置 `markdown_default`（默认开启） |
+
+- 偏好按发送者身份哈希保存在 `prefs/<哈希>.json`，只存一个布尔值，不保存聊天内容。
+- QQ 官方机器人若提示不允许发送 Markdown，AstrBot 会自动回退为纯文本；若回退后仍看到 `**` 或反引号，发送 `/sacc md off` 即可。
+- LLM 工具一律返回**纯文本**（便于模型理解与引用），由模型自行决定最终回复是否使用 Markdown；`/sacc md` 只影响手动指令回复，不影响 LLM。
 
 ## 自然语言
 
@@ -97,12 +126,24 @@ Added llm tool: sdtbu_ac_log
 - 「温度设成 24 度」
 - 「把空调关了」
 - 「最近谁调过空调？看看最近 10 条控制记录」
+- 「帮我开启自动温控，目标 25.5 度」
+- 「我现在登录的是哪个账号」
+- 「帮我退出登录」
 
 模型会调用对应工具。指令更稳定，自然语言更省事，两者可混用。
 
-- AI 可调用的工具：`sdtbu_ac_status`（状态）、`sdtbu_ac_control`（控制）、`sdtbu_ac_log`（只读日志，默认 10 条、最多 50 条）。
-- 分享类操作（生成邀请码、接受、撤销）**不开放给 AI**，只接受 `/sacc share ...` 指令，避免模型误操作授权。
+- AI 可调用的工具（覆盖除设备分享外的全部能力）：
+  - `sdtbu_ac_status`：状态与认证续约次数
+  - `sdtbu_ac_control`：风速 / 设定温度 / 开关 / 模式
+  - `sdtbu_ac_thermo`：自动温控开关、目标与状态
+  - `sdtbu_ac_log`：只读控制日志（默认 10 条、最多 50 条）
+  - `sdtbu_ac_whoami`：当前账号、设备、保活与共享身份
+  - `sdtbu_ac_login`：发送扫码登录二维码到私聊（需用户用企业微信扫码）
+  - `sdtbu_ac_logout`：退出登录或退出共享（与 `/sacc logout` 规则一致，仅在用户明确要求时使用）
+  - `sdtbu_ac_help`：指令帮助
+- 分享类操作（生成邀请码、接受、查看、撤销）**不开放给 AI**，只接受 `/sacc share ...` 指令，避免模型误操作授权。
 - 共享账号用自然语言查状态时，结果同样带「共享控制：<标签>（分享者槽位 …）」标注。
+- 底部工具结果统一为纯文本；最终回复使用纯文本还是 Markdown，由模型自行决定。
 
 ## 设备分享
 
@@ -116,6 +157,7 @@ Added llm tool: sdtbu_ac_log
 | 4. 撤销 | 分享者 | `/sacc share revoke <编号>` |
 
 - 邀请码 **6 位、10 分钟有效、仅能使用一次**；分享者最多同时分享给 **5 个账号**，未使用的邀请码最多 3 个。
+- Markdown 模式下，生成的 `/sacc share accept <邀请码>` 放在独立代码块中，方便直接复制转发。
 - 共享账号必须**尚未登录自己的账号**；如已有登录，先 `/sacc logout` 再接受。
 - 分享者 `/sacc logout` 会同时撤销全部共享与未用邀请码；共享账号 `/sacc logout` 只退出共享。
 - 共享账号的 `/sacc stats` 与自然语言状态查询第一行都会显示「共享控制：<你的昵称>」，`/sacc whoami` 显示分享者槽位。
@@ -149,7 +191,7 @@ Added llm tool: sdtbu_ac_log
 - 开启：`/sacc thermo 25.5`；查看：`/sacc thermo`；关闭：`/sacc thermo off`。
 - 前提是空调**已开启**且处于**制热**模式；否则会提示先 `/sacc on` / `/sacc mode heat`。运行中如果空调被关机或切到制冷，温控自动暂停，恢复后继续，不自动开关机或切模式。
 - 手动发 `/sacc h|m|l|a` 或让 AI 改风速会**关闭自动温控**（手动优先），回复里会提示。
-- 自动温控只接受 `/sacc thermo` 指令，不开放给 AI 工具。
+- 自动温控也可通过自然语言调用（工具 `sdtbu_ac_thermo`：目标温度 / `off` / 留空查状态）。
 - 实现采用**定时轮询**：每个开启温控的账号默认每 30 秒读一次 `getDeviceByNo`（`thermostat_interval` 可调，最低 10 秒），所有用户串行、走全局请求闸门。只有跨过阈值且当前风速与目标不一致时才下发一次 `AirWriteSpeed`，不会反复下发同档位。
 - 官方前端有 WebSocket 状态变更推送，但只推「变了」信号、仍需回查设备且依赖浏览器会话 Cookie；温控对延迟不敏感，轮询更简单可靠。
 - 每次实际调节（含失败）记入 `/sacc log`，显示为 `[自动温控]`。共享账号可以查看和设置温控，记录仍写入分享者的设备日志。
@@ -180,6 +222,7 @@ Added llm tool: sdtbu_ac_log
 | 共享账号提示「共享已失效」 | 分享者的登录过期了，让分享者重新 `/sacc login` 后再邀请 |
 | 温控开启后没动作 | 检查空调是否已开启且为制热模式；关机或制冷时温控会暂停并显示原因 |
 | 温控切到自动后不出热风 | 正常：自动挡按系统 24°C 执行，超过 24 度不加热，仅作待机兜底；低于目标会自动切回低速 |
+| 回复里出现 `**` 或反引号 | 当前平台不渲染 Markdown，发送 `/sacc md off` 切回纯文本 |
 
 ## 配置
 
@@ -194,18 +237,19 @@ WebUI → 插件管理 → 山东工商学院空调控制工具 → 配置。默
 | `command_interval` | float | 6.5 | 同一账号两条控制指令的最小间隔（秒） |
 | `idle_ttl` | int | 1800 | 空闲多久回收内存中的连接（秒），不影响已保存的登录 |
 | `thermostat_interval` | int | 30 | 自动温控读取室温的轮询间隔（秒），低于 10 秒按 10 秒执行 |
+| `markdown_default` | bool | true | 手动指令回复默认使用 Markdown 排版；用户可用 `/sacc md on\|off` 单独覆盖 |
 
 ## 数据与隐私
 
 | 项 | 说明 |
 | --- | --- |
-| 保存位置 | `AstrBot/data/plugin_data/astrbot_plugin_sdtbu_ac_control_tools/` 下的 `users/`、`shares.json`、`logs/`、`thermostats/` |
-| 保存内容 | `users/` 每用户一个 JSON，含 `CASTGC`、`token` 等登录凭据；`shares.json` 存共享关系与邀请码（只存身份哈希，另存共享账号昵称标签）；`logs/` 每设备一个 JSONL，存控制记录；`thermostats/` 每设备一个 JSON，只存温控开关、目标温度与最近动作 |
+| 保存位置 | `AstrBot/data/plugin_data/astrbot_plugin_sdtbu_ac_control_tools/` 下的 `users/`、`shares.json`、`logs/`、`thermostats/`、`prefs/` |
+| 保存内容 | `users/` 每用户一个 JSON，含 `CASTGC`、`token` 等登录凭据；`shares.json` 存共享关系与邀请码（只存身份哈希，另存共享账号昵称标签）；`logs/` 每设备一个 JSONL，存控制记录；`thermostats/` 每设备一个 JSON，只存温控开关、目标温度与最近动作；`prefs/` 每个发送者一个 JSON，只存 Markdown 偏好布尔值 |
 | 文件名 | `sha256(平台:用户标识)` 前 16 位，不可反推，不含学号 |
 | 数据流向 | 只在学校站点 `es.sdtbu.edu.cn`、`cas.sdtbu.edu.cn` 与本机之间，不发给任何第三方 |
 | 日志 | 只打印哈希前 8 位，不记录原始用户标识与凭据 |
 | 本人退出 | `/sacc logout`：清自己的会话并撤销自己的共享；共享账号则只退出共享 |
-| 彻底清除 | 停止插件后删除插件数据目录下的 `users/`、`shares.json`、`logs/`、`thermostats/` |
+| 彻底清除 | 停止插件后删除插件数据目录下的 `users/`、`shares.json`、`logs/`、`thermostats/`、`prefs/` |
 
 插件不采集、不上传任何个人信息；会话文件等同于登录态，请勿分享或提交到代码仓库。
 
@@ -215,6 +259,8 @@ WebUI → 插件管理 → 山东工商学院空调控制工具 → 配置。默
 - 每个账号最多分享给 5 个账号；邀请码 10 分钟过期且仅用一次。
 - 控制日志只保留最近 200 条，不做长期归档。
 - 自动温控依赖轮询，室温变化到切档最多约 30 秒延迟（`thermostat_interval` 可调）；只适用于制热模式。
+- Markdown 渲染取决于平台；不支持时可以 `/sacc md off` 切为纯文本，或把配置 `markdown_default` 设为 false。
+- 设备分享只能通过 `/sacc share ...` 指令操作，不开放给 LLM 工具。
 - 仅适用于已绑定空调的宿舍账号。
 - 中央空调机型可能不支持制冷/制热切换，是否执行取决于硬件。
 - 欠费或停暖期会被学校业务层拦截，插件会原样转出服务端提示。
