@@ -8,7 +8,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.2.0
+- 版本：1.3.0
 
 ## 能做什么
 
@@ -20,7 +20,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 | 自动保活 | 登录后每 5 分钟续期，失效自动换票，无需反复扫码 |
 | 设备分享 | 一次性邀请码授权其他账号共用你的登录，不重复扫码、不重复保活（最多 5 个账号） |
 | 控制日志 | 记录每次调整的时间、操作账号与结果，可查是哪个共享账号改的 |
-| 双入口 | `/sacc` 指令，或直接说人话让 AI 调用 |
+| 双入口 | `/sacc` 指令，或直接说人话让 AI 调用（状态、控制与日志查询） |
 
 ## 使用前确认
 
@@ -33,22 +33,24 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.2.0.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.3.0.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.2.0.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.3.0.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
-**安装成功标志**：日志出现下面两行（时间、版本号可不同）。
+**安装成功标志**：日志出现下面几行（时间、版本号可不同）。
 
 ```
 [sdtbu-ac] keep-alive scheduler started, interval=300s stagger=3.0s gate=1.0s
 Added llm tool: sdtbu_ac_status
+Added llm tool: sdtbu_ac_control
+Added llm tool: sdtbu_ac_log
 ```
 
 ## 首次使用
@@ -90,8 +92,13 @@ Added llm tool: sdtbu_ac_status
 - 「空调调到中速」
 - 「温度设成 24 度」
 - 「把空调关了」
+- 「最近谁调过空调？看看最近 10 条控制记录」
 
 模型会调用对应工具。指令更稳定，自然语言更省事，两者可混用。
+
+- AI 可调用的工具：`sdtbu_ac_status`（状态）、`sdtbu_ac_control`（控制）、`sdtbu_ac_log`（只读日志，默认 10 条、最多 50 条）。
+- 分享类操作（生成邀请码、接受、撤销）**不开放给 AI**，只接受 `/sacc share ...` 指令，避免模型误操作授权。
+- 共享账号用自然语言查状态时，结果同样带「共享控制：<标签>（分享者槽位 …）」标注。
 
 ## 设备分享
 
@@ -107,7 +114,7 @@ Added llm tool: sdtbu_ac_status
 - 邀请码 **6 位、10 分钟有效、仅能使用一次**；分享者最多同时分享给 **5 个账号**，未使用的邀请码最多 3 个。
 - 共享账号必须**尚未登录自己的账号**；如已有登录，先 `/sacc logout` 再接受。
 - 分享者 `/sacc logout` 会同时撤销全部共享与未用邀请码；共享账号 `/sacc logout` 只退出共享。
-- 共享账号的 `/sacc stats` 第一行会显示「共享控制：<你的昵称>」，`/sacc whoami` 显示分享者槽位。
+- 共享账号的 `/sacc stats` 与自然语言状态查询第一行都会显示「共享控制：<你的昵称>」，`/sacc whoami` 显示分享者槽位。
 - 分享者登录过期后共享自动失效；重新 `/sacc login` 后旧共享不会恢复，需重新邀请。
 
 ## 控制日志
@@ -120,6 +127,7 @@ Added llm tool: sdtbu_ac_status
 ```
 
 - `/sacc log` 查看最近 10 条，`/sacc log 30` 查看最近 30 条；默认保留最近 **200 条**。
+- 也可直接问机器人「最近谁调过空调」，由只读工具 `sdtbu_ac_log` 返回同样的记录。
 - `[本人]` 表示分享者自己操作；`[标签·别名]` 是共享账号，标签取自其昵称，别名是身份哈希前 8 位，不落原始账号 ID。
 - 失败的操作也会记录并带上失败原因（`... 失败：...`）。
 - 共享账号同样可以查看这份日志。

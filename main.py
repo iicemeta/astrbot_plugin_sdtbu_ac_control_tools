@@ -458,6 +458,12 @@ class SdtbuAcPlugin(Star):
         logger.error(f"[sdtbu-ac] unexpected error: {exc!r}")
         return f"操作失败：{exc}"
 
+    def _shared_banner(self, ctx: UserContext, actor: Actor | None) -> str:
+        """Prefix shown to a shared account, naming the label it shares under."""
+        if actor is None or not actor.shared:
+            return ""
+        return f"共享控制：{actor.label}（分享者槽位 {self._digest(ctx.key)}）\n"
+
     async def _state_text(self, ctx: UserContext) -> str:
         device = await ctx.ac.get_device()
         return AcController.describe(device)
@@ -598,11 +604,7 @@ class SdtbuAcPlugin(Star):
         except Exception as exc:  # noqa: BLE001
             yield event.plain_result(self._error_text(exc))
             return
-        prefix = ""
-        if actor is not None and actor.shared:
-            prefix = (
-                f"共享控制：{actor.label}（分享者槽位 {self._digest(ctx.key)}）\n"
-            )
+        prefix = self._shared_banner(ctx, actor)
         yield event.plain_result(
             f"{prefix}{text}\n{format_renewals(ctx.auth.session)}"
         )
@@ -1061,6 +1063,31 @@ class SdtbuAcPlugin(Star):
             return
         yield event.plain_result(SHARE_HELP_TEXT)
 
+    @staticmethod
+    def _parse_log_count(text: str) -> tuple[int | None, str]:
+        """Parse the optional count argument shared by the log command and tool."""
+        wanted = LOG_DEFAULT
+        raw = (text or "").strip()
+        if not raw:
+            return wanted, ""
+        try:
+            wanted = int(raw)
+        except ValueError:
+            return None, "条数必须是数字，例如：/sacc log 20"
+        if wanted <= 0:
+            return None, "条数必须大于 0。"
+        return min(wanted, LOG_MAX), ""
+
+    def _log_text(self, ctx: UserContext, wanted: int) -> str:
+        """Render the newest control-log entries for the owner's slot."""
+        log = ControlLog(self._logs_dir / f"{self._digest(ctx.key)}.jsonl")
+        entries = log.tail(wanted)
+        if not entries:
+            return "还没有控制记录。"
+        lines = [f"最近 {len(entries)} 条控制记录（按时间顺序）："]
+        lines.extend(format_log_entry(entry) for entry in entries)
+        return "\n".join(lines)
+
     @sacc.command("log")
     async def cmd_log(self, event: AstrMessageEvent, count: str = ""):
         """查看最近的控制记录
@@ -1072,26 +1099,11 @@ class SdtbuAcPlugin(Star):
         if ctx is None:
             yield event.plain_result(err)
             return
-        wanted = LOG_DEFAULT
-        text = (count or "").strip()
-        if text:
-            try:
-                wanted = int(text)
-            except ValueError:
-                yield event.plain_result("条数必须是数字，例如：/sacc log 20")
-                return
-            if wanted <= 0:
-                yield event.plain_result("条数必须大于 0。")
-                return
-            wanted = min(wanted, LOG_MAX)
-        log = ControlLog(self._logs_dir / f"{self._digest(ctx.key)}.jsonl")
-        entries = log.tail(wanted)
-        if not entries:
-            yield event.plain_result("还没有控制记录。")
+        wanted, problem = self._parse_log_count(count)
+        if wanted is None:
+            yield event.plain_result(problem)
             return
-        lines = [f"最近 {len(entries)} 条控制记录（按时间顺序）："]
-        lines.extend(format_log_entry(entry) for entry in entries)
-        yield event.plain_result("\n".join(lines))
+        yield event.plain_result(self._log_text(ctx, wanted))
 
     # ------------------------------------------------------------- llm tools
 
@@ -1106,9 +1118,10 @@ class SdtbuAcPlugin(Star):
         if ctx is None:
             return err
         try:
-            return await self._state_text(ctx)
+            state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
             return self._error_text(exc)
+        return f"{self._shared_banner(ctx, actor)}{state}"
 
     @filter.llm_tool(name="sdtbu_ac_control")
     async def tool_control(
@@ -1176,3 +1189,21 @@ class SdtbuAcPlugin(Star):
                     ctx, actor, action_key, f"{detail} 失败：{exc}", ok=False
                 )
             return self._error_text(exc)
+
+    @filter.llm_tool(name="sdtbu_ac_log")
+    async def tool_log(self, event: AstrMessageEvent, count: str = ""):
+        """查看最近的空调控制记录，包括操作时间、操作账号（本人或共享账号标签）与结果。只读，不会改动设备。
+
+        Args:
+            count(string): 要查看的最近记录条数，默认 10，最多 50。
+
+        Returns:
+            最近的控制记录文本；未登录或不在私聊时返回提示。
+        """
+        ctx, actor, err = self._guard(event)
+        if ctx is None:
+            return err
+        wanted, problem = self._parse_log_count(count)
+        if wanted is None:
+            return problem
+        return self._log_text(ctx, wanted)
