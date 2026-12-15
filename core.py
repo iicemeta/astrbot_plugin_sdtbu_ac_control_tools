@@ -50,6 +50,12 @@ SHARE_MAX_INVITES = 3
 SHARE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 CONTROL_LOG_LIMIT = 200
 
+# Automatic thermostat (software thermostat over the device's fan speeds).
+DEFAULT_THERMO_TARGET = 25.5
+THERMO_TARGET_MIN = 10.0
+THERMO_TARGET_MAX = 35.0
+DEFAULT_THERMO_INTERVAL = 30.0
+
 SPEED_AUTO, SPEED_LOW, SPEED_MID, SPEED_HIGH = 0, 1, 2, 3
 SPEED_NAMES = {0: "自动", 1: "低速", 2: "中速", 3: "高速"}
 MODE_COOL, MODE_HEAT = 1, 0
@@ -156,6 +162,23 @@ def format_temp(value: Any) -> str:
     if not math.isfinite(number):
         return "-"
     return f"{number:g}"
+
+
+def thermostat_desired_speed(room_temp: float, target: float) -> int:
+    """Pick the fan speed for one room-temperature reading.
+
+    Winter heating policy: at or below the target, run low speed so the fan
+    coil actually heats the room; above the target, fall back to auto so the
+    unit idles on its built-in 24°C limit instead of being switched off.
+
+    Args:
+        room_temp: Current room temperature in Celsius.
+        target: User-chosen target room temperature in Celsius.
+
+    Returns:
+        ``SPEED_LOW`` (1) or ``SPEED_AUTO`` (0).
+    """
+    return SPEED_LOW if float(room_temp) <= float(target) else SPEED_AUTO
 
 
 def format_renewals(session: Session) -> str:
@@ -511,6 +534,69 @@ class ControlLog:
         self.path.unlink(missing_ok=True)
 
 
+@dataclass
+class Thermostat:
+    """Persisted automatic thermostat settings for one owner slot."""
+
+    enabled: bool = False
+    target: float = DEFAULT_THERMO_TARGET
+    updated_at: float = 0.0
+    last_action: str = ""
+    last_action_at: float = 0.0
+
+
+class ThermostatStore:
+    """JSON-file persistence for thermostat settings."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load(self) -> Thermostat:
+        """Load settings, returning defaults on any missing or corrupt file."""
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return Thermostat()
+        if not isinstance(raw, dict):
+            return Thermostat()
+        state = Thermostat()
+        state.enabled = bool(raw.get("enabled"))
+        try:
+            target = float(raw.get("target", DEFAULT_THERMO_TARGET))
+        except (TypeError, ValueError):
+            target = DEFAULT_THERMO_TARGET
+        if not math.isfinite(target):
+            target = DEFAULT_THERMO_TARGET
+        state.target = round(
+            min(max(target, THERMO_TARGET_MIN), THERMO_TARGET_MAX), 1
+        )
+        try:
+            state.updated_at = float(raw.get("updated_at") or 0)
+        except (TypeError, ValueError):
+            state.updated_at = 0.0
+        state.last_action = str(raw.get("last_action") or "")[:300]
+        try:
+            state.last_action_at = float(raw.get("last_action_at") or 0)
+        except (TypeError, ValueError):
+            state.last_action_at = 0.0
+        return state
+
+    def save(self, state: Thermostat) -> None:
+        """Persist settings atomically."""
+        state.updated_at = time.time()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(asdict(state), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        tmp.replace(self.path)
+
+    def clear(self) -> None:
+        """Delete the stored settings if present."""
+        self.path.unlink(missing_ok=True)
+
+
 def format_log_entry(entry: dict[str, Any]) -> str:
     """Render one control-log entry for ``/sacc log``.
 
@@ -524,7 +610,9 @@ def format_log_entry(entry: dict[str, Any]) -> str:
     when = time.strftime("%m-%d %H:%M:%S", time.localtime(ts)) if ts > 0 else "—"
     label = str(entry.get("label") or "").strip()
     actor = str(entry.get("actor") or "").strip()
-    if label == "本人":
+    if actor == "system" and label:
+        who = label
+    elif label == "本人":
         who = "本人"
     elif label and actor and label != actor:
         who = f"{label}·{actor}"

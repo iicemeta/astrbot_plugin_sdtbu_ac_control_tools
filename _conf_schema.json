@@ -28,5 +28,10 @@
     "type": "int",
     "description": "内存中用户上下文的空闲回收时间（秒）。超时后关闭该用户的 HTTP 连接，不影响已保存的登录。",
     "default": 1800
+  },
+  "thermostat_interval": {
+    "type": "int",
+    "description": "自动温控的室温轮询间隔（秒）。每个开启温控的账号按该间隔读取一次设备状态，低于 10 秒按 10 秒执行。",
+    "default": 30
   }
 }

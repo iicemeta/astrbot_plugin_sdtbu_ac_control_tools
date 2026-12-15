@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -38,6 +39,7 @@ try:  # imported as a package by AstrBot
     from .core import (
         DEFAULT_GLOBAL_MIN_GAP,
         DEFAULT_KEEPALIVE_INTERVAL,
+        DEFAULT_THERMO_INTERVAL,
         MODE_COOL,
         MODE_HEAT,
         MODE_NAMES,
@@ -48,6 +50,8 @@ try:  # imported as a package by AstrBot
         SPEED_LOW,
         SPEED_MID,
         SPEED_NAMES,
+        THERMO_TARGET_MAX,
+        THERMO_TARGET_MIN,
         AcController,
         CasAuth,
         CommandRejected,
@@ -59,15 +63,19 @@ try:  # imported as a package by AstrBot
         SessionStore,
         ShareError,
         ShareStore,
+        Thermostat,
+        ThermostatStore,
         format_log_entry,
         format_renewals,
         format_temp,
         render_qr_png,
+        thermostat_desired_speed,
     )
 except ImportError:  # imported as a top-level module by tooling
     from core import (  # type: ignore[no-redef]
         DEFAULT_GLOBAL_MIN_GAP,
         DEFAULT_KEEPALIVE_INTERVAL,
+        DEFAULT_THERMO_INTERVAL,
         MODE_COOL,
         MODE_HEAT,
         MODE_NAMES,
@@ -78,6 +86,8 @@ except ImportError:  # imported as a top-level module by tooling
         SPEED_LOW,
         SPEED_MID,
         SPEED_NAMES,
+        THERMO_TARGET_MAX,
+        THERMO_TARGET_MIN,
         AcController,
         CasAuth,
         CommandRejected,
@@ -89,10 +99,13 @@ except ImportError:  # imported as a top-level module by tooling
         SessionStore,
         ShareError,
         ShareStore,
+        Thermostat,
+        ThermostatStore,
         format_log_entry,
         format_renewals,
         format_temp,
         render_qr_png,
+        thermostat_desired_speed,
     )
 
 HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
@@ -107,6 +120,8 @@ HELP_TEXT = """山东工商学院宿舍空调控制（仅私聊）
 /sacc logout         解除本机保存的登录（共享账号则退出共享）
 /sacc share ...      设备分享：让其他账号共用你的登录，无需重复扫码
 /sacc log [条数]     查看最近的控制记录（含是哪个共享账号操作）
+/sacc thermo <目标>  自动温控：室温≤目标切低速升温，>目标切自动（不关机）
+/sacc thermo off     关闭自动温控
 /sacc help           显示本帮助
 
 每个私聊对象互相独立：你只会看到、也只会控制自己宿舍的空调。
@@ -144,6 +159,7 @@ SPEED_INPUTS = {
 
 MAX_LIVE_USERS = 64
 SCHEDULER_TICK = 10.0
+THERMO_TICK = 5.0
 ALERT_AFTER_FAILURES = 3
 MAX_BACKOFF = 1800.0
 LOG_DEFAULT = 10
@@ -193,6 +209,10 @@ class Actor:
     shared: bool = False
 
 
+# System identity used for thermostat-driven control-log entries.
+THERMO_ACTOR = Actor(key="", digest="", alias="system", label="自动温控")
+
+
 class SdtbuAcPlugin(Star):
     """SDTBU air-conditioner control plugin."""
 
@@ -208,6 +228,7 @@ class SdtbuAcPlugin(Star):
         self._users_dir = self._data_dir / "users"
         self._users_dir.mkdir(parents=True, exist_ok=True)
         self._logs_dir = self._data_dir / "logs"
+        self._thermo_dir = self._data_dir / "thermostats"
         self._shares = ShareStore(self._data_dir / "shares.json")
         self._migrate_legacy_session()
 
@@ -218,6 +239,12 @@ class SdtbuAcPlugin(Star):
         self._stagger = self._positive(self.config.get("keepalive_stagger"), 3.0)
         self._command_gap = self._positive(self.config.get("command_interval"), 6.5)
         self._idle_ttl = self._positive(self.config.get("idle_ttl"), 1800.0)
+        self._thermo_interval = max(
+            10.0,
+            self._positive(
+                self.config.get("thermostat_interval"), DEFAULT_THERMO_INTERVAL
+            ),
+        )
         self._gate = RequestGate(
             self._positive(self.config.get("global_min_gap"), DEFAULT_GLOBAL_MIN_GAP)
         )
@@ -225,12 +252,15 @@ class SdtbuAcPlugin(Star):
         self._live: dict[str, UserContext] = {}
         self._background: set[asyncio.Task[Any]] = set()
         self._keepalive_task: asyncio.Task[Any] | None = None
+        self._thermo_task: asyncio.Task[Any] | None = None
+        self._thermo_next: dict[str, float] = {}
 
     # ------------------------------------------------------------- lifecycle
 
     async def initialize(self) -> None:
-        """Start the keep-alive scheduler."""
+        """Start the keep-alive and thermostat schedulers."""
         self._keepalive_task = asyncio.create_task(self._keepalive_loop())
+        self._thermo_task = asyncio.create_task(self._thermostat_loop())
         logger.info(
             "[sdtbu-ac] keep-alive scheduler started, "
             f"interval={self._interval:.0f}s stagger={self._stagger:.1f}s "
@@ -245,6 +275,9 @@ class SdtbuAcPlugin(Star):
         if self._keepalive_task is not None:
             self._keepalive_task.cancel()
             self._keepalive_task = None
+        if self._thermo_task is not None:
+            self._thermo_task.cancel()
+            self._thermo_task = None
         for ctx in list(self._live.values()):
             try:
                 await ctx.auth.aclose()
@@ -582,6 +615,211 @@ class SdtbuAcPlugin(Star):
             except Exception:  # noqa: BLE001
                 pass
 
+    # ------------------------------------------------------------ thermostat
+
+    def _thermo_path(self, digest: str) -> Path:
+        """Per-owner thermostat settings file."""
+        return self._thermo_dir / f"{digest}.json"
+
+    def _disable_thermostat(self, ctx: UserContext) -> bool:
+        """Turn off automatic thermostat, returning whether it was enabled."""
+        digest = self._digest(ctx.key)
+        store = ThermostatStore(self._thermo_path(digest))
+        state = store.load()
+        if not state.enabled:
+            return False
+        state.enabled = False
+        store.save(state)
+        self._thermo_next.pop(digest, None)
+        return True
+
+    def _clear_thermostat(self, digest: str) -> bool:
+        """Delete thermostat settings on logout; return whether it was enabled."""
+        store = ThermostatStore(self._thermo_path(digest))
+        was_enabled = store.load().enabled
+        store.clear()
+        self._thermo_next.pop(digest, None)
+        return was_enabled
+
+    async def _thermo_step(
+        self,
+        ctx: UserContext,
+        digest: str,
+        state: Thermostat,
+        device: dict[str, Any],
+    ) -> tuple[str, str]:
+        """Apply the thermostat rule to one device snapshot.
+
+        Only the fan speed is ever written. Power, mode and the device's own
+        temperature setting are left alone, so the unit is never switched off.
+
+        Returns:
+            ``(outcome, error)``; ``error`` is empty on success or when paused.
+        """
+        fan = device.get("deviceFan") or {}
+        if fan.get("fanStatus") != 1:
+            return "已暂停：空调未开启", ""
+        try:
+            mode = int(fan.get("fanModel"))
+        except (TypeError, ValueError):
+            return "已暂停：模式读数不可用", ""
+        if mode != MODE_HEAT:
+            return "已暂停：当前不是制热模式", ""
+        try:
+            room = float(fan.get("currentTemp"))
+        except (TypeError, ValueError):
+            return "已暂停：室温读数不可用", ""
+        if not math.isfinite(room):
+            return "已暂停：室温读数不可用", ""
+        desired = thermostat_desired_speed(room, state.target)
+        try:
+            current = int(fan.get("windSpeed"))
+        except (TypeError, ValueError):
+            current = -1
+        if current == desired:
+            return (
+                f"室温 {format_temp(room)}°C，当前已是{SPEED_NAMES[desired]}，无需调整",
+                "",
+            )
+        relation = "≤" if desired == SPEED_LOW else ">"
+        label = "低速（升温）" if desired == SPEED_LOW else "自动（待机）"
+        detail = (
+            f"室温 {format_temp(room)}°C {relation} 目标 "
+            f"{format_temp(state.target)}°C → {label}"
+        )
+        try:
+            await ctx.ac.set_speed(desired)
+        except Exception as exc:  # noqa: BLE001
+            failed = f"{detail} 失败：{exc}"
+            self._log_control(ctx, THERMO_ACTOR, "thermo", failed, ok=False)
+            state.last_action = failed
+            state.last_action_at = time.time()
+            ThermostatStore(self._thermo_path(digest)).save(state)
+            return "", self._error_text(exc)
+        self._log_control(ctx, THERMO_ACTOR, "thermo", detail)
+        state.last_action = detail
+        state.last_action_at = time.time()
+        ThermostatStore(self._thermo_path(digest)).save(state)
+        return detail, ""
+
+    async def _thermostat_one(self, owner: str, digest: str) -> None:
+        """Read one owner's device and apply the thermostat rule."""
+        state = ThermostatStore(self._thermo_path(digest)).load()
+        if not state.enabled:
+            return
+        ctx = self._ctx(owner)
+        try:
+            device = await ctx.ac.get_device()
+        except Exception as exc:  # noqa: BLE001
+            self._thermo_next[digest] = time.time() + min(
+                300.0, max(120.0, self._thermo_interval * 4)
+            )
+            logger.warning(
+                f"[sdtbu-ac] thermostat read failed for {digest[:8]}: {exc!r}"
+            )
+            return
+        outcome, error = await self._thermo_step(ctx, digest, state, device)
+        if error:
+            logger.warning(
+                f"[sdtbu-ac] thermostat action failed for {digest[:8]}: {error}"
+            )
+        else:
+            logger.debug(f"[sdtbu-ac] thermostat {digest[:8]}: {outcome}")
+
+    async def _thermostat_round(self) -> None:
+        """Check every enabled thermostat whose poll deadline has passed."""
+        if not self._thermo_dir.exists():
+            return
+        now = time.time()
+        due: list[tuple[float, str, str]] = []
+        seen: set[str] = set()
+        for path in sorted(self._thermo_dir.glob("*.json")):
+            digest = path.stem
+            seen.add(digest)
+            state = ThermostatStore(path).load()
+            if not state.enabled:
+                self._thermo_next.pop(digest, None)
+                continue
+            session = SessionStore(self._users_dir / f"{digest}.json").load()
+            if not session.owner or not session.has_credentials:
+                continue
+            next_at = self._thermo_next.get(digest)
+            if next_at is None:
+                # First sighting after startup: spread checks over a few seconds.
+                self._thermo_next[digest] = now + random.uniform(
+                    0.0, min(5.0, self._thermo_interval)
+                )
+                continue
+            if next_at <= now:
+                due.append((next_at, digest, session.owner))
+        for stale in list(self._thermo_next):
+            if stale not in seen:
+                self._thermo_next.pop(stale, None)
+        due.sort()
+        for _, digest, owner in due:
+            self._thermo_next[digest] = (
+                time.time() + self._thermo_interval + random.uniform(0.0, 3.0)
+            )
+            await self._thermostat_one(owner, digest)
+
+    async def _thermostat_loop(self) -> None:
+        """Poll enabled thermostats serially; never in parallel."""
+        while True:
+            try:
+                await asyncio.sleep(THERMO_TICK)
+                await self._thermostat_round()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - keep the loop alive
+                logger.warning(f"[sdtbu-ac] thermostat loop error: {exc!r}")
+
+    async def _thermo_status_text(
+        self,
+        ctx: UserContext,
+        digest: str,
+        state: Thermostat,
+        actor: Actor | None,
+    ) -> str:
+        """Render the user-facing thermostat status block."""
+        banner = self._shared_banner(ctx, actor)
+        if not state.enabled:
+            return (
+                f"{banner}自动温控：未开启\n"
+                f"发送 /sacc thermo <目标温度> 开启（例如 /sacc thermo {format_temp(state.target)}），"
+                "/sacc thermo off 关闭。\n"
+                "规则：室温 ≤ 目标 → 低速升温；室温 > 目标 → 自动待机（不会关机）。"
+            )
+        lines = [
+            f"{banner}自动温控：已开启（目标 {format_temp(state.target)}°C）",
+            "规则：室温 ≤ 目标 → 低速升温；室温 > 目标 → 自动待机（不会关机）",
+        ]
+        try:
+            device = await ctx.ac.get_device()
+        except Exception as exc:  # noqa: BLE001
+            lines.append(f"当前状态读取失败：{self._error_text(exc)}")
+        else:
+            fan = device.get("deviceFan") or {}
+            power = "已开启" if fan.get("fanStatus") == 1 else "已关闭"
+            speed = SPEED_NAMES.get(fan.get("windSpeed"), "未知")
+            mode = MODE_NAMES.get(int(fan.get("fanModel") or 0), "未知")
+            lines.append(
+                f"当前：室温 {format_temp(fan.get('currentTemp'))}°C · "
+                f"风速 {speed} · 模式 {mode} · 电源 {power}"
+            )
+            if fan.get("fanStatus") != 1:
+                lines.append("状态：已暂停（空调未开启，重新开启后自动继续）")
+            elif int(fan.get("fanModel") or 0) != MODE_HEAT:
+                lines.append("状态：已暂停（当前不是制热模式）")
+        if state.last_action:
+            lines.append(
+                f"最近动作：{_fmt_time(state.last_action_at)}  {state.last_action}"
+            )
+        next_at = self._thermo_next.get(digest)
+        if next_at:
+            lines.append(f"下次检查：约 {_fmt_time(next_at)}")
+        lines.append(f"检查间隔：{self._thermo_interval:.0f} 秒")
+        return "\n".join(lines)
+
     # -------------------------------------------------------------- commands
 
     @sacc.command("help")
@@ -639,16 +877,19 @@ class SdtbuAcPlugin(Star):
         if ctx is None:
             return event.plain_result(err)
         detail = f"风速 → {SPEED_NAMES[speed]}"
+        stopped = False
         try:
             await ctx.ac.set_speed(speed)
             self._log_control(ctx, actor, "speed", detail)
+            stopped = self._disable_thermostat(ctx)
             state = await self._state_text(ctx)
         except Exception as exc:  # noqa: BLE001
             self._log_control(
                 ctx, actor, "speed", f"{detail} 失败：{exc}", ok=False
             )
             return event.plain_result(self._error_text(exc))
-        return event.plain_result(f"已切换风速：{SPEED_NAMES[speed]}\n\n{state}")
+        notice = "\n\n（已关闭自动温控，手动风速优先）" if stopped else ""
+        return event.plain_result(f"已切换风速：{SPEED_NAMES[speed]}\n\n{state}{notice}")
 
     @sacc.command("temp")
     async def cmd_temp(self, event: AstrMessageEvent, value: float = 0.0):
@@ -881,12 +1122,15 @@ class SdtbuAcPlugin(Star):
             ctx.auth.client.cookies.clear()
             self._live.pop(ctx.key, None)
             removed, invites = self._shares.remove_all_for_owner(digest)
+            thermo_was = self._clear_thermostat(digest)
             tail = ""
             if removed or invites:
                 tail = f"同时撤销了 {removed} 个共享授权"
                 if invites:
                     tail += f"，作废 {invites} 个未使用的邀请码"
                 tail += "。"
+            if thermo_was:
+                tail += "自动温控已关闭。"
             yield event.plain_result(
                 "已解除你这个账号在本机的登录，其他用户不受影响。"
                 f"{tail}下次控制前请重新 /sacc login。"
@@ -1105,6 +1349,91 @@ class SdtbuAcPlugin(Star):
             return
         yield event.plain_result(self._log_text(ctx, wanted))
 
+    @sacc.command("thermo", alias={"温控"})
+    async def cmd_thermo(self, event: AstrMessageEvent, arg: str = ""):
+        """自动温控：室温过低切低速升温，超过目标切自动
+
+        Args:
+            arg(string): 目标温度（如 25.5）；off 关闭；留空查看状态
+        """
+        ctx, actor, err = self._guard(event)
+        if ctx is None:
+            yield event.plain_result(err)
+            return
+        digest = self._digest(ctx.key)
+        store = ThermostatStore(self._thermo_path(digest))
+        state = store.load()
+        raw = (arg or "").strip()
+        lowered = raw.lower()
+        if lowered in {"off", "stop", "disable", "关", "关闭"}:
+            if not state.enabled:
+                yield event.plain_result(
+                    "自动温控当前未开启。发送 /sacc thermo <目标温度> 开启。"
+                )
+                return
+            state.enabled = False
+            store.save(state)
+            self._thermo_next.pop(digest, None)
+            yield event.plain_result("已关闭自动温控，空调当前风速保持不变。")
+            return
+        if not raw or lowered in {"status", "状态"}:
+            yield event.plain_result(
+                await self._thermo_status_text(ctx, digest, state, actor)
+            )
+            return
+        try:
+            target = round(float(raw), 1)
+        except ValueError:
+            yield event.plain_result(
+                "目标温度必须是数字，例如：/sacc thermo 25.5；关闭用 /sacc thermo off"
+            )
+            return
+        if not math.isfinite(target) or not (
+            THERMO_TARGET_MIN <= target <= THERMO_TARGET_MAX
+        ):
+            yield event.plain_result(
+                f"目标温度需在 {THERMO_TARGET_MIN:g}–{THERMO_TARGET_MAX:g}°C 之间，"
+                "例如 /sacc thermo 25.5。"
+            )
+            return
+        try:
+            device = await ctx.ac.get_device()
+        except Exception as exc:  # noqa: BLE001
+            yield event.plain_result(self._error_text(exc))
+            return
+        fan = device.get("deviceFan") or {}
+        if fan.get("fanStatus") != 1:
+            yield event.plain_result(
+                "空调当前未开启。请先发送 /sacc on 开启空调，再设置自动温控。"
+            )
+            return
+        try:
+            mode = int(fan.get("fanModel"))
+        except (TypeError, ValueError):
+            mode = -1
+        if mode != MODE_HEAT:
+            yield event.plain_result(
+                "当前不是制热模式。自动温控仅用于制热，"
+                "请先发送 /sacc mode heat 再开启。"
+            )
+            return
+        state.enabled = True
+        state.target = target
+        store.save(state)
+        self._thermo_next[digest] = (
+            time.time() + self._thermo_interval + random.uniform(0.0, 3.0)
+        )
+        message, error = await self._thermo_step(ctx, digest, state, device)
+        lines = [
+            f"自动温控已开启：目标 {format_temp(target)}°C",
+            "规则：室温 ≤ 目标 → 低速升温；室温 > 目标 → 自动待机（不会关机）。",
+        ]
+        if error:
+            lines.append(f"首次调整失败：{error}")
+        elif message:
+            lines.append(message)
+        yield event.plain_result("\n".join(lines))
+
     # ------------------------------------------------------------- llm tools
 
     @filter.llm_tool(name="sdtbu_ac_status")
@@ -1152,7 +1481,10 @@ class SdtbuAcPlugin(Star):
                 detail = f"风速 → {SPEED_NAMES[SPEED_INPUTS[value_key]]}"
                 await ctx.ac.set_speed(SPEED_INPUTS[value_key])
                 self._log_control(ctx, actor, "speed", detail)
+                stopped = self._disable_thermostat(ctx)
                 note = f"风速已设为 {SPEED_NAMES[SPEED_INPUTS[value_key]]}"
+                if stopped:
+                    note += "（已关闭自动温控，手动风速优先）"
             elif action_key == "temp":
                 if not value_key:
                     return "temp 需要提供目标温度，例如 24"
@@ -1200,7 +1532,7 @@ class SdtbuAcPlugin(Star):
         Returns:
             最近的控制记录文本；未登录或不在私聊时返回提示。
         """
-        ctx, actor, err = self._guard(event)
+        ctx, _actor, err = self._guard(event)
         if ctx is None:
             return err
         wanted, problem = self._parse_log_count(count)
