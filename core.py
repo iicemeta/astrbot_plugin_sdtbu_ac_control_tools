@@ -27,8 +27,10 @@ from urllib.parse import parse_qs, quote
 
 import httpx
 
-ES_BASE = "https://es.sdtbu.edu.cn"
 CAS_BASE = "https://cas.sdtbu.edu.cn"
+CAS_HOST = "cas.sdtbu.edu.cn"
+ES_BASE = "https://es.sdtbu.edu.cn"
+ES_HOST = "es.sdtbu.edu.cn"
 CAS_SERVICE = f"{ES_BASE}/cas-api//cas/casRedirect"
 HATCH_API = f"{ES_BASE}/hatch-api/api"
 USER_AGENT = (
@@ -83,20 +85,41 @@ class ShareError(Exception):
     """A device-share operation was refused; the message is user-facing."""
 
 
-def _cookie_value(jar: httpx.Cookies, name: str) -> str:
-    """Read a cookie without depending on domain matching.
+def _cookie_value(jar: httpx.Cookies, name: str, host: str = "") -> str:
+    """Read a cookie, optionally restricted to one host.
+
+    A long-lived client can hold same-named cookies for several domains
+    (CAS and ES both set ``JSESSIONID``) or paths, so callers that need one
+    origin pass ``host`` to avoid picking up an unrelated session.
 
     Args:
-        jar: The client cookie jar.
+        jar: The cookie jar to scan.
+        name: Cookie name to look up.
+        host: Optional host (e.g. ``es.sdtbu.edu.cn``) to match.
+
+    Returns:
+        The first matching cookie value, or an empty string when absent.
+    """
+    for cookie in jar.jar:
+        if cookie.name != name or not cookie.value:
+            continue
+        if host and cookie.domain.lstrip(".") != host:
+            continue
+        return cookie.value
+    return ""
+
+
+def _response_cookie(resp: httpx.Response, name: str) -> str:
+    """Read a cookie set by *this* response's ``Set-Cookie`` header.
+
+    Args:
+        resp: The HTTP response just received.
         name: Cookie name to look up.
 
     Returns:
-        The cookie value, or an empty string when absent.
+        The value set by this response, or an empty string.
     """
-    for cookie in jar.jar:
-        if cookie.name == name and cookie.value:
-            return cookie.value
-    return ""
+    return _cookie_value(resp.cookies, name)
 
 
 def _query_value(url: str, name: str) -> str:
@@ -738,6 +761,9 @@ class CasAuth:
             A ``(uuid, qr_content)`` tuple.
         """
         uid = str(uuid.uuid4())
+        # Drop cookies from any previous (possibly expired) session so the scan
+        # poll and the exchange that follows start from a clean jar.
+        self.client.cookies.clear()
         content = (
             f"{CAS_BASE}/cas/qyQrLogin?uuid={uid}&service={quote(CAS_SERVICE, safe='')}"
         )
@@ -760,7 +786,9 @@ class CasAuth:
         body = resp.text.strip()
         if not body:
             return None
-        castgc = _cookie_value(self.client.cookies, "CASTGC")
+        castgc = _response_cookie(resp, "CASTGC")
+        if not castgc:
+            castgc = _cookie_value(self.client.cookies, "CASTGC", CAS_HOST)
         if castgc:
             self.session.castgc = castgc
             self.store.save(self.session)
@@ -804,8 +832,10 @@ class CasAuth:
     # ------------------------------------------------------------- exchange
 
     def _set_castgc(self, castgc: str) -> None:
-        """Put the CASTGC into the cookie jar so redirects carry it."""
-        self.client.cookies.set("CASTGC", castgc, domain="cas.sdtbu.edu.cn", path="/")
+        """Put the CASTGC into the cookie jar with the server's own path."""
+        # The CAS server sets CASTGC with path=/cas/; using path=/ leaves a
+        # second, stale cookie behind whenever the server rotates or clears it.
+        self.client.cookies.set("CASTGC", castgc, domain=CAS_HOST, path="/cas/")
         self.session.castgc = castgc
 
     async def login_with_castgc(self, castgc: str | None = None) -> Session:
@@ -826,6 +856,10 @@ class CasAuth:
             if not ticket_source:
                 raise LoginRequired("没有可用的 CAS 凭据，请扫码登录")
             previous_castgc = self.session.castgc
+            # The HTTP client is reused across sessions; drop every stale CAS
+            # and ES cookie before re-exchanging so an expired JSESSIONID or
+            # old-path CASTGC cannot pollute the ticket chain.
+            self.client.cookies.clear()
             self._set_castgc(ticket_source)
 
             st = await self._fetch_service_ticket()
@@ -836,7 +870,7 @@ class CasAuth:
             self.session.token = token
             self.session.jsessionid = jsessionid
             self.session.token_checked_at = time.time()
-            rotated = _cookie_value(self.client.cookies, "CASTGC")
+            rotated = _cookie_value(self.client.cookies, "CASTGC", CAS_HOST)
             if rotated:
                 self.session.castgc = rotated
                 if previous_castgc and rotated != previous_castgc:
@@ -866,7 +900,11 @@ class CasAuth:
             f"{ES_BASE}/cas-api//cas/casRedirect?ticket={service_ticket}",
             headers={"User-Agent": USER_AGENT},
         )
-        jsessionid = _cookie_value(self.client.cookies, "JSESSIONID")
+        # Prefer the cookie issued by this very response; the jar may also hold
+        # a CAS-domain JSESSIONID or an expired ES one.
+        jsessionid = _response_cookie(resp, "JSESSIONID")
+        if not jsessionid:
+            jsessionid = _cookie_value(self.client.cookies, "JSESSIONID", ES_HOST)
         if not jsessionid:
             location = resp.headers.get("location", "")
             jsessionid = _query_value(location, "JSESSIONID")

@@ -8,7 +8,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.5.0
+- 版本：1.5.1
 
 ## 能做什么
 
@@ -35,14 +35,14 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.5.0.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.5.1.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.5.0.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.5.1.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
@@ -216,6 +216,7 @@ Added llm tool: sdtbu_ac_help
 | 提示「操作过于频繁」 | 同一账号两次操作间隔需 ≥ 6.5 秒，稍等再发 |
 | 设了温度但显示没变 | 回复里会给出「设备实际生效 X°C」——18–24 是服务端标称范围，超出仍下发，但设备可能回写；以回复的回读值为准 |
 | 收到「连续 3 次保活失败」提醒 | 登录已过期，重新 `/sacc login` |
+| 过期后重新扫码报「casRedirect 未返回单点登录参数」 | 旧版本会把上一个会话残留的 `JSESSIONID`/旧路径 `CASTGC` 带进换票；1.5.1 已在重登前清空旧 Cookie 并按响应取新会话，升级后直接 `/sacc login` 即可 |
 | 二维码扫了没反应 | 二维码 120 秒有效，重新发送 `/sacc login` |
 | 指令没反应，日志有大量超时 | 机器人出口访问不了 `es.sdtbu.edu.cn`，检查网络 |
 | 「邀请码无效或已过期」 | 邀请码 10 分钟过期且只能用一次，重新 `/sacc share invite` |
