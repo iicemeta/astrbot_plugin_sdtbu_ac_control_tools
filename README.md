@@ -8,7 +8,7 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 
 - 插件名：`astrbot_plugin_sdtbu_ac_control_tools`
 - 显示名：山东工商学院空调控制工具
-- 版本：1.5.1
+- 版本：1.5.2
 
 ## 能做什么
 
@@ -35,14 +35,14 @@ AstrBot 插件。在 QQ 上**私聊**机器人，查询和调节自己宿舍的�
 **方式一：上传 zip（推荐）**
 
 1. 打开 AstrBot WebUI → 插件管理 → 从文件安装。
-2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.5.1.zip`，确认。
+2. 选择 `astrbot_plugin_sdtbu_ac_control_tools-v1.5.2.zip`，确认。
 3. 等待依赖自动安装完成，插件列表出现「山东工商学院空调控制工具」。
 
 **方式二：手动解压**
 
 ```bash
 # 目录名必须保持 astrbot_plugin_sdtbu_ac_control_tools
-unzip astrbot_plugin_sdtbu_ac_control_tools-v1.5.1.zip -d AstrBot/data/plugins/
+unzip astrbot_plugin_sdtbu_ac_control_tools-v1.5.2.zip -d AstrBot/data/plugins/
 # 然后重载插件或重启 AstrBot
 ```
 
@@ -59,6 +59,19 @@ Added llm tool: sdtbu_ac_login
 Added llm tool: sdtbu_ac_logout
 Added llm tool: sdtbu_ac_help
 ```
+
+## 更新
+
+AstrBot 的「检测到新版本 / 更新到 x.y.z」**不是**按 git commit 判断的：Dashboard 只对通过插件市场源安装（`install_source.install_method` 为 `market`）的插件，拿已安装 `metadata.yaml` 的版本和插件源 JSON 里的 `version` 比较；git 仓库只在真正更新时用于拉取代码（且克隆后会删掉 `.git`）。AstrBot 默认插件源（cloud.astrbot.app）尚未收录本插件，所以需要先添加本仓库自带的插件源：
+
+1. WebUI → 插件 → 插件市场 → 右上角当前插件源按钮（默认显示「默认插件源」）→ **添加插件源**。
+2. 插件源地址填 `https://raw.githubusercontent.com/iicemeta/astrbot_plugin_sdtbu_ac_control_tools/main/plugin-market.json`，点「下一步」解析成功后保存（名称会自动填为「山商空调插件源」）。
+3. 插件 → 已安装 → 本插件卡片「…」菜单 → **更换插件源** → 选择「山商空调插件源」→ 确认。若当前是旧版 zip 安装，建议先用 1.5.2 的 zip 覆盖一次，让 `metadata.yaml` 带上 `repo` 字段。
+4. 之后每次发新版，`metadata.yaml` 与 `plugin-market.json` 的 `version` 同步递增并推送，卡片上就会出现「更新到 x.y.z」，点击确认即可从 GitHub 拉取最新代码并重载。
+
+> 也可以不添加市场源：`metadata.yaml` 已声明 `repo`，卡片「…」→「更换插件源」里会出现「直接使用仓库地址」。这条路点「更新」时只会弹出「未检测到新版本，强制重新安装」并拉取仓库最新代码，不会显示新版本角标。
+>
+> 若以后插件上架 AstrBot 官方插件市场（cloud.astrbot.app/publish），走默认插件源安装的用户无需添加上述自定义源即可自动检测更新。
 
 ## 首次使用
 
@@ -224,6 +237,7 @@ Added llm tool: sdtbu_ac_help
 | 温控开启后没动作 | 检查空调是否已开启且为制热模式；关机或制冷时温控会暂停并显示原因 |
 | 温控切到自动后不出热风 | 正常：自动挡按系统 24°C 执行，超过 24 度不加热，仅作待机兜底；低于目标会自动切回低速 |
 | 回复里出现 `**` 或反引号 | 当前平台不渲染 Markdown，发送 `/sacc md off` 切回纯文本 |
+| 插件卡片不提示新版本，点更新却弹「未检测到新版本」 | AstrBot 靠插件市场源比对版本，不是看 git；按「更新」一节添加并绑定「山商空调插件源」，或接受强制重装只拉取最新代码 |
 
 ## 配置
 

@@ -1,2 +1,6 @@
 # 统一 LF：插件要能原样 docker cp 进容器运行，行尾不能因平台变化
 * text=auto eol=lf
+
+# 插件市场源文件只给 AstrBot 拉取更新用，不打进插件发布包 / 仓库归档
+plugin-market.json export-ignore
+plugin-market-md5.json export-ignore

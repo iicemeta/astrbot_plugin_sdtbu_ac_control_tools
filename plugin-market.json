@@ -1,0 +1,54 @@
+{
+  "$meta": {
+    "schema_version": 1,
+    "name": "山商空调插件源",
+    "version": "2026-12-19",
+    "homepage": "https://github.com/iicemeta/astrbot_plugin_sdtbu_ac_control_tools",
+    "repository": "https://github.com/iicemeta/astrbot_plugin_sdtbu_ac_control_tools",
+    "description": "iicemeta 自维护的 AstrBot 插件源（当前收录山东工商学院空调控制工具）",
+    "categories": [
+      {
+        "id": "utility",
+        "display_name": "实用工具",
+        "i18n": {
+          "zh-CN": {
+            "display_name": "实用工具"
+          },
+          "en-US": {
+            "display_name": "Utilities"
+          }
+        }
+      }
+    ]
+  },
+  "iicemeta/astrbot_plugin_sdtbu_ac_control_tools": {
+    "author": "iicemeta",
+    "name": "astrbot_plugin_sdtbu_ac_control_tools",
+    "version": "1.5.2",
+    "repo": "https://github.com/iicemeta/astrbot_plugin_sdtbu_ac_control_tools",
+    "desc": "山东工商学院宿舍空调控制工具（仅私聊，一人一份会话）：扫码登录、自动保活、指令与自然语言控制、设备分享、控制日志、自动温控与 Markdown 回复。",
+    "display_name": "山东工商学院空调控制工具",
+    "short_desc": "用 /sacc 或自然语言控制宿舍空调",
+    "category": "utility",
+    "tags": [
+      "airconditioner",
+      "sdtbu",
+      "campus",
+      "iot"
+    ],
+    "support_platforms": [
+      "aiocqhttp",
+      "qq_official",
+      "telegram",
+      "wecom",
+      "wecom_ai_bot",
+      "lark",
+      "dingtalk",
+      "discord",
+      "slack",
+      "webchat"
+    ],
+    "astrbot_version": ">=4.16,<5",
+    "updated_at": "2026-12-19T15:30:00+08:00"
+  }
+}
